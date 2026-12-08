@@ -100,6 +100,14 @@ Produces `larp-rt-ultra.addon64` compiled with `/O2 /EHa /std:c++20 /W4 /WX /MT`
 
 ---
 
+## For `larp` Fork Authors (Native Rust Implementation Guide)
+
+Want to understand every engine offset or implement these RT & DLSS-RR improvements natively inside your own `larp` fork (with zero ReShade dependency)? See the complete clean-room technical reference:
+
+- **[docs/IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md)** — full RVA map, `Q2+` hybrid vs. `Q3` failure-mode proofs, live SR/ScreenProbes/Radiance Cache/RT-shadow denoiser globals, hidden `bvh_quality = 4` + 2 GB Sparse pool sizing, `rt_local_shadows` boot-pool CTD guard, and `larp-gpu` DLSS-RR fixes (`dlss.rs`, `gbuffer.rs`, `rrdecode.rs`).
+
+---
+
 ## Compatibility & Safety
 
 - **Target build:** PE TimeDateStamp `0x6AF783D4` (`b99f876b`). Automatically aborts cleanly without hooking if loaded against a mismatched binary.
