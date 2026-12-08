@@ -1,0 +1,18 @@
+# Build artifacts & local logs/config
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+*.ini
+*.addon64
+*.dll
+*.exe
+*.zip
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
