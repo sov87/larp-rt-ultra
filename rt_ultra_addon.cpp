@@ -1,4 +1,4 @@
-// larp-rt-ultra.addon64 — Live PC Ultra+ RT & DLSS-RR Clarity Add-on for larp
+// larp-rt-ultra.addon64 — Live PC Ultra+ RT & DLSS-RR Clarity Add-on for larp (v2.0)
 // Standalone ReShade 6.8+ add-on (zero D3D12/DXGI hooks — compatible with larp-hdr & larp-weather-fix).
 // Zero modifications to title files, saves, or larp.exe.
 // Licensed under GPL-3.0-or-later.
@@ -28,9 +28,8 @@
 
 extern "C" __declspec(dllexport) const char* NAME = "Larp RT Ultra+";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Unlocks clean PC Ultra+ ray tracing (hidden BVH quality 4, High+ Q2 hybrid with Q3 SSR/atlas upgrades "
-    "and zero 8x8 reflection grid, 4K sun shadow cascades, permanent Q3 QNaN guard), sharpens LODs & textures, "
-    "and tunes live SR/RTGI/ScreenProbes/RT-shadow denoisers for crisp native DLSS and clean DLSS-RR pass-through.";
+    "True PC Max RT: unlocks full-res Q3 GI/SR + 8px RTGI probes (with QNaN, full-res direct SR mode, and SR_Destroy double-free fixes), "
+    "hidden BVH Tier 4, Ultra RT Sun/Local/Soft shadows, live NGX DLSS-RR monitoring, and crisp denoiser/RTGI tuning.";
 
 namespace {
 
@@ -40,6 +39,7 @@ namespace {
 constexpr uint32_t kExpectedTimestamp = 0x6AF783D4u;
 constexpr uint32_t kMinImageSize      = 0x0AC00000u;
 constexpr size_t   kSettingsBlockSize = 0x6F8u;
+constexpr int      kCurrentCfgVersion = 8;
 
 // Known compile-time PE .data stock baselines (prevents double-scaling if another layer modified RAM)
 constexpr float kStockSrMinAlpha2[2]   = { 0.025f, 0.05f };
@@ -63,13 +63,32 @@ constexpr uintptr_t kRtQualityQ2_40      = 0x06B4D9A0; // i32 SSR max march step
 constexpr uintptr_t kRtQualityQ2_70      = 0x06B4D9D0; // f32[4] RT reflection roughness cutoff ([0.5,0.75] -> [1.0,2.0])
 constexpr uintptr_t kRtQualityQ2_F0      = 0x06B4DA50; // i32 Radiance Cache world probe atlas (16 -> 32)
 
-// Entry 3 = Ultra (0x06B4DA60): permanent QNaN guard for degenerate +0x80/+0x90/+0xA0 = [1,1,1,1]
-constexpr uintptr_t kRtQualityQ3_80      = 0x06B4DAE0; // f32[4]
-constexpr uintptr_t kRtQualityQ3_90      = 0x06B4DAF0; // f32[4]
-constexpr uintptr_t kRtQualityQ3_A0      = 0x06B4DB00; // f32[4]
-constexpr uintptr_t kSrLiveVec160        = 0x0876E160; // f32[4] copied from Q+0x80
-constexpr uintptr_t kSrLiveVec170        = 0x0876E170; // f32[4] copied from Q+0x90
-constexpr uintptr_t kSrLiveVec180        = 0x0876E180; // f32[4] copied from Q+0xA0
+// Entry 3 = Ultra (0x06B4DA60): full-res SR (+0x20/24/28 = 0,0,0) + configurable ScreenProbes + QNaN guard
+constexpr uintptr_t kRtQualityQ3_00      = 0x06B4DA60; // i32 ScreenProbes spacing (stock 8; opt 32 or 16 for huge FPS gain!)
+constexpr uintptr_t kRtQualityQ3_04      = 0x06B4DA64; // i32 ScreenProbes per cell (stock 1; 4 for 32px, 2 for 16px)
+constexpr uintptr_t kRtQualityQ3_0C      = 0x06B4DA6C; // f32 RTGI CB scale (stock 4.0f; 2.0f for 32px/16px)
+constexpr uintptr_t kRtQualityQ3_2C      = 0x06B4DA8C; // i32 SR temp sample cap 1 (stock 16 -> 2)
+constexpr uintptr_t kRtQualityQ3_30      = 0x06B4DA90; // i32 SR temp sample cap 2 (stock 16 -> 2)
+constexpr uintptr_t kRtQualityQ3_38      = 0x06B4DA98; // i32 SR spatial ATrous steps (stock 16 -> 2)
+constexpr uintptr_t kRtQualityQ3_60      = 0x06B4DAC0; // f32[4] -> copied to DF70 & DF80
+constexpr uintptr_t kRtQualityQ3_70      = 0x06B4DAD0; // f32[4] -> copied to DF90
+constexpr uintptr_t kRtQualityQ3_80      = 0x06B4DAE0; // f32[4] -> copied to E160
+constexpr uintptr_t kRtQualityQ3_90      = 0x06B4DAF0; // f32[4] -> copied to E170
+constexpr uintptr_t kRtQualityQ3_A0      = 0x06B4DB00; // f32[4] -> copied to E180
+constexpr uintptr_t kSrLiveDF70          = 0x06B4DF70; // f32[4] live copy of Q+0x60
+constexpr uintptr_t kSrLiveDF80          = 0x06B4DF80; // f32[4] live copy of Q+0x60
+constexpr uintptr_t kSrLiveDF90          = 0x06B4DF90; // f32[4] live copy of Q+0x70
+constexpr uintptr_t kSrLiveVec160        = 0x0876E160; // f32[4] live copy of Q+0x80
+constexpr uintptr_t kSrLiveVec170        = 0x0876E170; // f32[4] live copy of Q+0x90
+constexpr uintptr_t kSrLiveVec180        = 0x0876E180; // f32[4] live copy of Q+0xA0
+
+// Active ScreenProbes spacing globals (sub_141EE7BC0 clamps DC88 = min(DC88, spacing) permanently!)
+constexpr uintptr_t kRtgiActiveSpacing   = 0x06B4DC84; // i32 live ScreenProbes spacing
+constexpr uintptr_t kRtgiProbeClamp      = 0x06B4DC88; // i32 sticky min clamp (stock 32; must reset before re-init!)
+
+// Active SR/GI runtime mode globals (writable .data)
+constexpr uintptr_t kSrActiveGiTier      = 0x06B4DEF4; // i32 written in sr_init_reset (0..3)
+constexpr uintptr_t kSrUpscaleMode       = 0x06B4DF58; // u8: 1 = half-res 2x upscaler (Q0..Q2), 0 = true full-res direct path (Q3)
 
 // Stochastic Reflections (SR) live denoiser & trace globals (writable .data)
 constexpr uintptr_t kSrMinAlpha2         = 0x06B4DF00; // f32[2] (qword load in sub_14358DF90) stock [0.025, 0.05]
@@ -83,7 +102,7 @@ constexpr uintptr_t kSrSpatialSteps      = 0x06B4E030; // i32    stock 4 (Q0..2)
 
 // RTGI ScreenProbes + World-Space Radiance Cache live globals (writable .data)
 constexpr uintptr_t kRtgiScreenWeight    = 0x06B4DC94; // f32 stock 8.0f   (ScreenProbes temporal/spatial filter weight)
-constexpr uintptr_t kRtgiScreenHyst      = 0x06B4DC98; // f32 stock 0.995f (ScreenProbes temporal hysteresis!)
+constexpr uintptr_t kRtgiScreenHyst      = 0x06B4DC98; // f32 stock 0.995f (ScreenProbes temporal hysteresis)
 constexpr uintptr_t kRtgiHysteresis1     = 0x06B4DD94; // f32 stock 0.995f (Radiance Cache primary hysteresis)
 constexpr uintptr_t kRtgiHysteresis2     = 0x06B4DD9C; // f32 stock 0.95f  (Radiance Cache secondary hysteresis)
 constexpr uintptr_t kRtgiUpdateIters     = 0x06B4DE20; // i32 stock 1      (2*N passes/frame)
@@ -99,12 +118,19 @@ constexpr uintptr_t kRtLocalBlendBase2   = 0x06B53224; // f32 stock 0.75f
 // Cascade shadow depth-bias multipliers (.rdata RO; VirtualProtect guarded)
 constexpr uintptr_t kCascadeDepthBias4   = 0x063DD9B0; // f32[4] stock [0.5, 1.0, 1.3, 2.0]
 
-// 5 verified non-AVX hook targets (zero collisions with larp hooks, 100% MinHook HDE64 verified)
+// 6 verified non-AVX hook targets (zero collisions with larp hooks, 100% MinHook HDE64 verified)
 constexpr uintptr_t kFnSrFrameUpdate     = 0x0022AEE0; // void __fastcall() — 1x/frame on render thread
 constexpr uintptr_t kFnSrInitReset       = 0x01EEA9E0; // void __fastcall(int64_t) — SR/RTGI init on frame reset
+constexpr uintptr_t kFnSrDestroy         = 0x0358D170; // int64_t __fastcall() — guards Q3 E640==E680 / E660==E6A0 double-free
 constexpr uintptr_t kFnBvhApplyWrap      = 0x05C13630; // int64_t __fastcall() — calls sub_145C137B0(dword_146ADE5BC)
 constexpr uintptr_t kFnBvhSetGlobal      = 0x05ED8050; // void __fastcall(int32_t) — sets dword_146ADE5BC in sys_apply
 constexpr uintptr_t kFnBvhPoolInit       = 0x00BFB0B0; // int64_t __fastcall(uint32_t) — BVH pool alloc on reset thread
+
+// SR aliased tile buffer arrays in .bss (aliased when Q3 full-res sr_W == full_W)
+constexpr uintptr_t kSrTileBufA          = 0x0876E640; // qword[3]
+constexpr uintptr_t kSrTileViewA         = 0x0876E660; // qword[3]
+constexpr uintptr_t kSrTileBufB          = 0x0876E680; // qword[3]
+constexpr uintptr_t kSrTileViewB         = 0x0876E6A0; // qword[3]
 } // namespace rva
 
 // SettingsManager struct offsets
@@ -124,7 +150,7 @@ constexpr size_t kBvhQuality         = 0x4F8; // i32 (0..4; 4 = hidden PC Ultra+
 constexpr size_t kLodScale           = 0x524; // f32
 constexpr size_t kTexLodScaleGlobal  = 0x528; // f32
 constexpr size_t kRtDirShadows       = 0x588; // i32 (1..3; >=1 enables full-res RT sun shadows)
-constexpr size_t kRtLocalShadows     = 0x58C; // i32 (0..3; boot-only pool in sub_145B28160!)
+constexpr size_t kRtLocalShadows     = 0x58C; // i32 (0..3; keep 0/Low to avoid blocky local shadows; boot-only pool!)
 constexpr size_t kRtLodLightShadows  = 0x590; // u8  (0..1)
 constexpr size_t kRtDynamicShadows   = 0x591; // u8  (0..1)
 constexpr size_t kShadowSoftShadows  = 0x5AC; // i32 (0..3; keep 0 for cleanest shadows)
@@ -133,65 +159,76 @@ constexpr size_t kVrsEnabled         = 0x619; // u8  (0..1)
 constexpr size_t kManualMipBias      = 0x620; // f32
 } // namespace set_off
 
+// NGX feature IDs (from nvsdk_ngx_defs.h / larp dlss.rs)
+constexpr int32_t kNgxFeatureSuperSampling     = 1;
+constexpr int32_t kNgxFeatureFrameGeneration   = 12;
+constexpr int32_t kNgxFeatureRayReconstruction = 13;
+
 enum class Preset : int {
-    Vanilla         = 0,
-    PcUltraDlss     = 1,
-    PcUltraMax      = 2,
-    DlssRrClean     = 3,
-    Custom          = 4,
+    Vanilla       = 0,
+    BalancedUltra = 1,
+    Max5090Sr     = 2,
+    Max5090Rr     = 3,
+    Custom        = 4,
 };
 
 struct Config {
     bool   master_enable            = true;
-    bool   auto_apply_on_attach     = false; // RAM clarity + BVH 4 always auto-apply; SettingsManager reset is manual
-    int    active_preset            = static_cast<int>(Preset::PcUltraDlss);
+    bool   auto_apply_on_attach     = true;  // Auto-submit engine settings once in-game
+    int    active_preset            = static_cast<int>(Preset::Max5090Rr);
 
     // Engine quality & geometry overrides (applied via SettingsManager + update-thread BVH hooks)
     bool   override_engine_settings = true;
-    int    gi_quality               = 2;     // 2 = Clean High+ Hybrid (avoids Q3 full-res 8x8 grid & double-free)
-    bool   q2_hybrid_upgrades       = true;  // patches Q3's clean SSR=32, Atlas=32, Roughness=[1,2] into Q2!
-    bool   q2_rtgi_8px_probes       = false; // optional Q3 8px RTGI ScreenProbes (4x probe density; test separately)
-    bool   fix_q3_nan_bug           = true;  // always armed if user ever runs Tier 3
-    int    q3_nan_mode              = 0;     // 0 = Q1 proven [0.75..1.0], 1 = High-range [0.95..1.0]
+    int    gi_quality               = 3;     // 3 = True Full-Res Q3 SR (direct DF58=0) + configurable ScreenProbes
+    int    q3_probe_mode            = 0;     // 0 = 32px Fast (Q2 RTGI + Full-Res Q3 SR!), 1 = 16px Ultra, 2 = 8px Native Q3
+    bool   q2_hybrid_upgrades       = true;  // also upgrades Q2 if user picks Q2+ Hybrid
+    bool   q2_rtgi_8px_probes       = false; // only relevant when gi_quality == 2 (Q3 already uses native 8px probes)
+    bool   fix_q3_nan_bug           = true;  // permanent Q3 QNaN + full-res direct SR mode guard
+    int    q3_nan_mode              = 0;     // 0 = Q2 proven [0.0..0.25], 1 = Q1 [0.75..1.0]
     int    bvh_quality              = 4;     // 4 = hidden PC Ultra+ (1.0x HD meshes, 16/16 slices)
     int    dir_shadow_quality       = 3;     // 3 = 4096x16384 sun shadow cascades
     int    local_shadow_quality     = 3;     // 3 = 1024 local shadow pool
     int    rt_dir_shadows           = 3;     // 3 = Ultra (full-res RT sun shadows)
-    int    rt_local_shadows         = 3;     // 1..3 when booted >0 (locked at 0 if booted at 0)
+    int    rt_local_shadows         = 3;     // 3 = Ultra (Wave32-fixed shaders; requires booting >0 in settings.ini!)
+    int    shadow_soft_shadows      = 3;     // 3 = Ultra (clean with LOOPS_OPEN + Wave32 shadow fixes)
     bool   rt_lod_light_shadows     = true;
     bool   rt_dynamic_shadows       = true;
-    bool   keep_soft_shadows_safe   = true;  // keeps shadow_soft_shadows = 0
-    float  world_height_shadows     = 3.0f;  // 0.0..3.0 (larp settings.rs range)
-    float  lod_scale                = 2.0f;  // 1.0..3.0
-    float  tex_lod_scale            = 1.4f;  // 1.0..2.0 (squared internally)
-    float  manual_mip_bias          = -0.5f; // -2.0..0.0
+    bool   keep_soft_shadows_safe   = false; // legacy 1.2.2/1.2.3 workaround (forces soft shadows Low)
+    float  world_height_shadows     = 2.0f;  // 0.0..3.0
+    float  lod_scale                = 1.75f; // 1.0..3.0 (crisp without CPU/geometry stall)
+    float  tex_lod_scale            = 1.25f; // 1.0..2.0 (squared internally)
+    float  manual_mip_bias          = -0.35f;// -2.0..0.0
     bool   disable_vrs              = true;  // vrs_enabled = 0
 
-    // Instant RAM clarity tuning (takes effect immediately on next frame, zero reset)
+    // Instant RAM clarity & denoiser tuning (takes effect next frame, zero reset)
+    // Note: The title composites SR + RTGI + RT Shadows into one HDR buffer BEFORE DLSS-RR,
+    // so keeping a light, crisp SR denoiser (ATrous=2) prevents raw 1-spp speckle/smearing
+    // while clamping Q3's stock 16-pass ATrous GPU cliff down to 2 crisp passes!
     bool   tune_sr_reflections      = true;
-    bool   sr_denoiser_enable       = true;  // false = clean DLSS-RR pass-through (skips ATrous + history bind)
-    int    sr_spatial_steps         = 2;     // 0 = skip ATrous blur, 1..16 = active
-    int    sr_temp_sample_cap       = 2;     // 0x06B4DF18/DF1C: stock 2 (Q2), 1 for DLSS-RR clean pass-through
-    float  sr_temporal_ramp         = 2.5f;  // 0x06B4DF48: stock 8.0f (real live temporal ramp!)
-    float  sr_min_blend_alpha       = 0.18f; // 0x06B4DF40: stock 0.05f (real live min blend alpha!)
-    float  sr_min_alpha_scale       = 2.4f;  // multiplies stock [0.025, 0.05] at 0x06B4DF00
-    float  sr_trace_dist_scale      = 2.0f;  // multiplies stock [75, 150, 75, 75] at 0x06B4E010
+    bool   sr_denoiser_enable       = true;  // true = crisp 2-pass SR denoiser (prevents 1-spp speckle before DLSS-RR)
+    bool   auto_protect_rr_fallback = true;  // if DLSS-RR drops to DLSS-SR, auto-restore crisp game SR denoiser
+    int    sr_spatial_steps         = 2;     // 2 = crisp & fast (overrides Q3's 16-pass ATrous stall)
+    int    sr_temp_sample_cap       = 2;     // 0x06B4DF18/DF1C: stock 2 (overrides Q3's 16)
+    float  sr_temporal_ramp         = 3.0f;  // 0x06B4DF48: stock 8.0f -> responsive 3.0f (zero smear)
+    float  sr_min_blend_alpha       = 0.15f; // 0x06B4DF40: stock 0.05f -> crisp 0.15f (no ghosting, no speckle)
+    float  sr_min_alpha_scale       = 2.0f;  // multiplies stock [0.025, 0.05] at 0x06B4DF00
+    float  sr_trace_dist_scale      = 1.5f;  // multiplies stock [75, 150, 75, 75] -> [112.5m, 225m]
 
     bool   tune_rtgi_probes         = true;
-    float  rtgi_screen_hyst         = 0.90f; // 0x06B4DC98: stock 0.995f (ScreenProbes temporal hysteresis!)
-    float  rtgi_screen_weight       = 4.5f;  // 0x06B4DC94: stock 8.0f   (ScreenProbes filter weight!)
-    float  rtgi_hysteresis1         = 0.92f; // 0x06B4DD94: stock 0.995f (Radiance Cache)
-    float  rtgi_hysteresis2         = 0.85f; // 0x06B4DD9C: stock 0.95f
-    float  rtgi_hysteresis3         = 0.88f; // 0x06B4DE28: stock 0.95f
-    int    rtgi_update_iters        = 2;     // 0x06B4DE20: stock 1 (2*N passes/frame)
-    int    rtgi_update_batch        = 16;    // 0x06B4DE24: stock 8
+    float  rtgi_screen_hyst         = 0.94f; // 0x06B4DC98: stock 0.995f -> stable & responsive
+    float  rtgi_screen_weight       = 5.0f;  // 0x06B4DC94: stock 8.0f
+    float  rtgi_hysteresis1         = 0.94f; // 0x06B4DD94: stock 0.995f
+    float  rtgi_hysteresis2         = 0.90f; // 0x06B4DD9C: stock 0.95f
+    float  rtgi_hysteresis3         = 0.90f; // 0x06B4DE28: stock 0.95f
+    int    rtgi_update_iters        = 1;     // 0x06B4DE20: stock 1 (2 passes/frame — avoids 9x ray FPS cliff!)
+    int    rtgi_update_batch        = 12;    // 0x06B4DE24: stock 8 -> 12 (+50% responsiveness without FPS cliff)
 
-    bool   tune_rt_local_shadows    = true;
-    float  rt_local_blend1          = 0.90f; // 0x06B531DC: stock 1.0f
-    float  rt_local_blend_base1     = 0.30f; // 0x06B5321C: stock 0.25f
-    float  rt_local_blend_base2     = 0.80f; // 0x06B53224: stock 0.75f
+    bool   tune_rt_local_shadows    = false; // keep stock local shadow blend when rt_local_shadows = Low (0)
+    float  rt_local_blend1          = 0.85f; // 0x06B531DC: stock 1.0f
+    float  rt_local_blend_base1     = 0.40f; // 0x06B5321C: stock 0.25f
+    float  rt_local_blend_base2     = 0.85f; // 0x06B53224: stock 0.75f
 
-    bool   tighten_cascade_bias     = false; // optional .rdata [0.5, 0.85, 1.0, 1.35]
+    bool   tighten_cascade_bias     = true;  // .rdata [0.5, 0.85, 1.0, 1.35]
 
     bool   verbose_log              = false;
 };
@@ -214,9 +251,11 @@ static Config make_preset(Preset p) {
             c.dir_shadow_quality       = 2;
             c.local_shadow_quality     = 2;
             c.rt_dir_shadows           = 1;
-            c.rt_local_shadows         = 1;
+            c.rt_local_shadows         = 0;
+            c.shadow_soft_shadows      = 0;
             c.rt_lod_light_shadows     = false;
             c.rt_dynamic_shadows       = true;
+            c.keep_soft_shadows_safe   = false;
             c.world_height_shadows     = 0.0f;
             c.lod_scale                = 1.0f;
             c.tex_lod_scale            = 1.0f;
@@ -241,63 +280,78 @@ static Config make_preset(Preset p) {
             c.rt_local_blend_base2     = 0.75f;
             break;
 
-        case Preset::PcUltraDlss:
-            // Default Config{} already matches PC Ultra (Crisp Native DLSS / DLAA)
-            break;
-
-        case Preset::PcUltraMax:
+        case Preset::BalancedUltra:
             c.gi_quality               = 2;
             c.q2_hybrid_upgrades       = true;
             c.q2_rtgi_8px_probes       = false;
-            c.lod_scale                = 2.5f;
-            c.tex_lod_scale            = 1.6f;
-            c.manual_mip_bias          = -0.65f;
+            c.bvh_quality              = 4;
+            c.dir_shadow_quality       = 3;
+            c.local_shadow_quality     = 3;
+            c.rt_dir_shadows           = 3;
+            c.rt_local_shadows         = 3;
+            c.shadow_soft_shadows      = 3;
+            c.keep_soft_shadows_safe   = false;
+            c.world_height_shadows     = 1.5f;
+            c.lod_scale                = 1.5f;
+            c.tex_lod_scale            = 1.2f;
+            c.manual_mip_bias          = -0.25f;
             c.sr_denoiser_enable       = true;
-            c.sr_spatial_steps         = 1;
-            c.sr_temp_sample_cap       = 1;
-            c.sr_temporal_ramp         = 2.0f;
-            c.sr_min_blend_alpha       = 0.25f;
-            c.sr_min_alpha_scale       = 3.0f;
-            c.sr_trace_dist_scale      = 3.0f;
-            c.rtgi_screen_hyst         = 0.86f;
-            c.rtgi_screen_weight       = 3.5f;
-            c.rtgi_hysteresis1         = 0.90f;
-            c.rtgi_hysteresis2         = 0.82f;
-            c.rtgi_hysteresis3         = 0.85f;
-            c.rtgi_update_iters        = 3;
-            c.rtgi_update_batch        = 24;
-            c.rt_local_blend1          = 0.88f;
-            c.rt_local_blend_base1     = 0.35f;
-            c.rt_local_blend_base2     = 0.82f;
+            c.auto_protect_rr_fallback = true;
+            c.sr_spatial_steps         = 2;
+            c.sr_temp_sample_cap       = 2;
+            c.sr_temporal_ramp         = 3.0f;
+            c.sr_min_blend_alpha       = 0.15f;
+            c.sr_min_alpha_scale       = 2.0f;
+            c.sr_trace_dist_scale      = 1.25f;
+            c.rtgi_screen_hyst         = 0.94f;
+            c.rtgi_screen_weight       = 5.0f;
+            c.rtgi_hysteresis1         = 0.94f;
+            c.rtgi_hysteresis2         = 0.90f;
+            c.rtgi_hysteresis3         = 0.90f;
+            c.rtgi_update_iters        = 1;
+            c.rtgi_update_batch        = 10;
+            c.tune_rt_local_shadows    = false;
             c.tighten_cascade_bias     = true;
             break;
 
-        case Preset::DlssRrClean:
-            // Clean pass-through for NVIDIA DLSS Ray Reconstruction (zero double-denoise, zero 8x8 grid!)
-            c.gi_quality               = 2;
+        case Preset::Max5090Sr:
+            // True Max Ultra: Full-Res Q3 SR (direct DF58=0) + 16px RTGI ScreenProbes (4x denser than Q2, 4x faster than 8px)
+            c.gi_quality               = 3;
+            c.q3_probe_mode            = 1;
             c.q2_hybrid_upgrades       = true;
             c.q2_rtgi_8px_probes       = false;
-            c.lod_scale                = 2.0f;
-            c.tex_lod_scale            = 1.4f;
-            c.manual_mip_bias          = -0.5f;
-            c.sr_denoiser_enable       = false; // skips ATrous + history bind cleanly
-            c.sr_spatial_steps         = 0;
-            c.sr_temp_sample_cap       = 1;     // CB[0x70]=1.0, CB[0x74]=4.0 (1 sample per 2x2 sub-pixel!)
-            c.sr_temporal_ramp         = 1.0f;  // 0x06B4DF48 real live ramp -> 1.0 (instant!)
-            c.sr_min_blend_alpha       = 0.40f; // 0x06B4DF40 real live min alpha -> 0.40 (minimal smear!)
-            c.sr_min_alpha_scale       = 6.0f;  // [0.15, 0.30]
-            c.sr_trace_dist_scale      = 2.5f;
-            c.rtgi_screen_hyst         = 0.80f; // 0x06B4DC98 ScreenProbes 99.5% -> 80%
-            c.rtgi_screen_weight       = 2.5f;  // 0x06B4DC94 ScreenProbes filter 8.0 -> 2.5
-            c.rtgi_hysteresis1         = 0.82f;
-            c.rtgi_hysteresis2         = 0.78f;
-            c.rtgi_hysteresis3         = 0.80f;
-            c.rtgi_update_iters        = 3;
-            c.rtgi_update_batch        = 24;
-            c.rt_local_blend1          = 0.85f;
-            c.rt_local_blend_base1     = 0.40f;
-            c.rt_local_blend_base2     = 0.85f;
+            c.bvh_quality              = 4;
+            c.dir_shadow_quality       = 3;
+            c.local_shadow_quality     = 3;
+            c.rt_dir_shadows           = 3;
+            c.rt_local_shadows         = 3;
+            c.shadow_soft_shadows      = 3;
+            c.keep_soft_shadows_safe   = false;
+            c.world_height_shadows     = 2.0f;
+            c.lod_scale                = 1.75f;
+            c.tex_lod_scale            = 1.25f;
+            c.manual_mip_bias          = -0.35f;
+            c.sr_denoiser_enable       = true;
+            c.auto_protect_rr_fallback = true;
+            c.sr_spatial_steps         = 2;
+            c.sr_temp_sample_cap       = 2;
+            c.sr_temporal_ramp         = 3.0f;
+            c.sr_min_blend_alpha       = 0.15f;
+            c.sr_min_alpha_scale       = 2.0f;
+            c.sr_trace_dist_scale      = 1.5f;
+            c.rtgi_screen_hyst         = 0.94f;
+            c.rtgi_screen_weight       = 5.0f;
+            c.rtgi_hysteresis1         = 0.94f;
+            c.rtgi_hysteresis2         = 0.90f;
+            c.rtgi_hysteresis3         = 0.90f;
+            c.rtgi_update_iters        = 1;
+            c.rtgi_update_batch        = 12;
+            c.tune_rt_local_shadows    = false;
             c.tighten_cascade_bias     = true;
+            break;
+
+        case Preset::Max5090Rr:
+            // Default Config{} matches True Max Fast: Full-Res Q3 SR (direct DF58=0) + 32px RTGI, BVH 4, Ultra Shadows, Crisp ATrous=2
             break;
 
         case Preset::Custom:
@@ -355,7 +409,10 @@ struct LiveTelemetry {
     int32_t  q2_ssr_steps         = 0;
     int32_t  q2_atlas_dim         = 0;
     int32_t  q2_rtgi_spacing      = 0;
+    int32_t  live_rtgi_spacing    = 0;
     uint8_t  sr_denoiser_on       = 1;
+    uint8_t  sr_upscale_mode      = 1;
+    int32_t  sr_active_gi_tier    = -1;
     int32_t  sr_spatial_steps     = 0;
     int32_t  sr_temp_cap1         = 0;
     float    sr_temporal_ramp     = 0.0f;
@@ -386,6 +443,49 @@ struct Stats {
 };
 
 // ---------------------------------------------------------------------------
+// Live NGX (DLSS-RR / DLSS-SR / DLSS-FG) monitor — zero D3D12/DXGI hooks
+// ---------------------------------------------------------------------------
+constexpr size_t kMaxNgxHandles = 32;
+
+struct NgxHandleSlot {
+    std::atomic<const void*> handle{nullptr};
+    std::atomic<int32_t>     feature_id{0};
+};
+
+struct NgxState {
+    std::atomic<bool>     hooked{false};
+    std::atomic<bool>     dlssd_loaded{false};
+    std::atomic<uint32_t> rr_creates{0};
+    std::atomic<uint32_t> sr_creates{0};
+    std::atomic<uint32_t> fg_creates{0};
+    std::atomic<uint32_t> rr_create_fails{0};
+    std::atomic<uint32_t> rr_eval_fails{0};
+    std::atomic<uint64_t> rr_evals{0};
+    std::atomic<uint64_t> sr_evals{0};
+    std::atomic<uint64_t> fg_evals{0};
+    std::atomic<uint64_t> unknown_evals{0};
+    std::atomic<uint64_t> last_rr_eval_ms{0};
+    std::atomic<uint64_t> last_sr_eval_ms{0};
+    std::atomic<uint64_t> last_fg_eval_ms{0};
+    std::atomic<uint64_t> last_unknown_eval_ms{0};
+    std::atomic<uint32_t> last_rr_err{0};
+    NgxHandleSlot         slots[kMaxNgxHandles];
+};
+
+enum class UpscalerLiveState : int {
+    UnknownNoNgx    = 0, // _nvngx.dll not loaded / not hooked (FSR or native TAA)
+    IdleNoEvals     = 1, // _nvngx.dll hooked, waiting for first upscaler dispatch (loading/menu)
+    DlssRrActive    = 2, // DLSS Ray Reconstruction (Feature 13) actively evaluating
+    DlssRrDrop      = 3, // DLSS-RR fell back to DLSS-SR!
+    DlssSrOnly      = 4, // DLSS Super Resolution (Feature 1) running, RR not active
+    DlssLateAttach  = 5, // NGX evaluating a handle created before our hook attached
+};
+
+static inline bool ngx_succeeded(uint32_t rc) {
+    return (rc & 0xFFF00000u) != 0xBAD00000u;
+}
+
+// ---------------------------------------------------------------------------
 // Global state
 // ---------------------------------------------------------------------------
 HINSTANCE              g_hinst = nullptr;
@@ -397,12 +497,16 @@ Config                 g_cfg{};
 std::atomic<bool>      g_verbose_log{false};
 std::atomic<uint32_t>  g_cfg_generation{1};
 std::atomic<bool>      g_req_submit_settings{false};
+std::atomic<bool>      g_req_submit_vanilla{false};
+std::atomic<bool>      g_q2_bounce_needed{false};
+std::atomic<bool>      g_q2_bounce_return{false};
 std::atomic<bool>      g_did_auto_submit{false};
+std::atomic<bool>      g_rr_fallback_protected{false};
 
 std::atomic<uintptr_t> g_game_base{0};
 std::atomic<uint32_t>  g_game_size{0};
 std::atomic<int>       g_hooks_installed{0};
-std::atomic<int32_t>   g_boot_rt_local_shadows{-1}; // -1=unknown, 0=booted off (1-slot pool, locked), >0=33-slot pool
+std::atomic<int32_t>   g_boot_rt_local_shadows{-1}; // -1=unknown, 0=booted off (1-slot pool), >0=33-slot pool
 std::atomic<bool>      g_stop_thread{false};
 std::atomic<bool>      g_shutting_down{false};
 std::atomic<int32_t>   g_in_hook{0};
@@ -415,14 +519,16 @@ std::atomic<bool>      g_cascade_bias_patched{false};
 std::mutex             g_telem_mutex;
 LiveTelemetry          g_telem{};
 Stats                  g_stats{};
+NgxState               g_ngx{};
 
 std::mutex             g_status_mutex;
 std::string            g_status_msg = "Scanning for target module...";
 std::mutex             g_log_mutex;
 
-// Original function pointers
+// Original function pointers (Game)
 using FnSrFrameUpdate = void    (__fastcall*)();
 using FnSrInitReset   = void    (__fastcall*)(int64_t);
+using FnSrDestroy     = int64_t (__fastcall*)();
 using FnBvhApplyWrap  = int64_t (__fastcall*)();
 using FnBvhSetGlobal  = void    (__fastcall*)(int32_t);
 using FnBvhPoolInit   = int64_t (__fastcall*)(uint32_t);
@@ -430,9 +536,19 @@ using FnMgrSet        = uint8_t (__fastcall*)(uintptr_t, const void*);
 
 FnSrFrameUpdate g_orig_sr_frame_update = nullptr;
 FnSrInitReset   g_orig_sr_init_reset   = nullptr;
+FnSrDestroy     g_orig_sr_destroy      = nullptr;
 FnBvhApplyWrap  g_orig_bvh_apply_wrap  = nullptr;
 FnBvhSetGlobal  g_orig_bvh_set_global  = nullptr;
 FnBvhPoolInit   g_orig_bvh_pool_init   = nullptr;
+
+// Original function pointers (_nvngx.dll)
+using FnNgxCreateFeature   = uint32_t (__cdecl*)(void*, int32_t, void*, void**);
+using FnNgxEvaluateFeature = uint32_t (__cdecl*)(void*, const void*, const void*, const void*);
+using FnNgxReleaseFeature  = uint32_t (__cdecl*)(void*);
+
+FnNgxCreateFeature   g_orig_ngx_create   = nullptr;
+FnNgxEvaluateFeature g_orig_ngx_evaluate = nullptr;
+FnNgxReleaseFeature  g_orig_ngx_release  = nullptr;
 
 struct HookGuard {
     bool active = false;
@@ -496,6 +612,167 @@ static void log_line(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------------------
+// NGX Handle Tracking & Live Upscaler State
+// ---------------------------------------------------------------------------
+static void ngx_record_handle(const void* handle, int32_t feature_id) {
+    if (!handle) return;
+    // Update existing slot if address reused
+    for (auto& s : g_ngx.slots) {
+        if (s.handle.load(std::memory_order_acquire) == handle) {
+            s.feature_id.store(feature_id, std::memory_order_release);
+            return;
+        }
+    }
+    // Insert into first empty slot
+    for (auto& s : g_ngx.slots) {
+        const void* expected = nullptr;
+        if (s.handle.compare_exchange_strong(expected, handle, std::memory_order_acq_rel)) {
+            s.feature_id.store(feature_id, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+static int32_t ngx_lookup_feature(const void* handle) {
+    if (!handle) return 0;
+    for (const auto& s : g_ngx.slots) {
+        if (s.handle.load(std::memory_order_acquire) == handle) {
+            return s.feature_id.load(std::memory_order_acquire);
+        }
+    }
+    return 0;
+}
+
+static void ngx_forget_handle(const void* handle) {
+    if (!handle) return;
+    for (auto& s : g_ngx.slots) {
+        if (s.handle.load(std::memory_order_acquire) == handle) {
+            s.feature_id.store(0, std::memory_order_release);
+            s.handle.store(nullptr, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+static uint32_t __cdecl hook_ngx_create(void* list, int32_t feature_id, void* params, void** out_handle) {
+    HookGuard guard;
+    const uint32_t rc = g_orig_ngx_create(list, feature_id, params, out_handle);
+    if (guard.active) {
+        if (ngx_succeeded(rc) && out_handle && *out_handle) {
+            ngx_record_handle(*out_handle, feature_id);
+            if (feature_id == kNgxFeatureRayReconstruction) {
+                g_ngx.rr_creates.fetch_add(1, std::memory_order_relaxed);
+                log_line("NGX CreateFeature: DLSS Ray Reconstruction (feature=13) created OK");
+            } else if (feature_id == kNgxFeatureSuperSampling) {
+                g_ngx.sr_creates.fetch_add(1, std::memory_order_relaxed);
+                log_line("NGX CreateFeature: DLSS Super Resolution (feature=1) created OK");
+            } else if (feature_id == kNgxFeatureFrameGeneration) {
+                g_ngx.fg_creates.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (feature_id == kNgxFeatureRayReconstruction) {
+            g_ngx.rr_create_fails.fetch_add(1, std::memory_order_relaxed);
+            g_ngx.last_rr_err.store(rc, std::memory_order_relaxed);
+            log_line("NGX CreateFeature: DLSS Ray Reconstruction FAILED (rc=0x%08X)", rc);
+        }
+    }
+    return rc;
+}
+
+static uint32_t __cdecl hook_ngx_evaluate(void* list, const void* handle, const void* params, const void* progress) {
+    HookGuard guard;
+    const int32_t feat = guard.active ? ngx_lookup_feature(handle) : 0;
+    const uint32_t rc = g_orig_ngx_evaluate(list, handle, params, progress);
+    if (guard.active) {
+        const uint64_t now = GetTickCount64();
+        if (feat == kNgxFeatureRayReconstruction) {
+            if (ngx_succeeded(rc)) {
+                g_ngx.rr_evals.fetch_add(1, std::memory_order_relaxed);
+                g_ngx.last_rr_eval_ms.store(now, std::memory_order_release);
+            } else {
+                g_ngx.rr_eval_fails.fetch_add(1, std::memory_order_relaxed);
+                g_ngx.last_rr_err.store(rc, std::memory_order_relaxed);
+            }
+        } else if (feat == kNgxFeatureSuperSampling) {
+            if (ngx_succeeded(rc)) {
+                g_ngx.sr_evals.fetch_add(1, std::memory_order_relaxed);
+                g_ngx.last_sr_eval_ms.store(now, std::memory_order_release);
+            }
+        } else if (feat == kNgxFeatureFrameGeneration) {
+            if (ngx_succeeded(rc)) {
+                g_ngx.fg_evals.fetch_add(1, std::memory_order_relaxed);
+                g_ngx.last_fg_eval_ms.store(now, std::memory_order_release);
+            }
+        } else if (ngx_succeeded(rc)) {
+            g_ngx.unknown_evals.fetch_add(1, std::memory_order_relaxed);
+            g_ngx.last_unknown_eval_ms.store(now, std::memory_order_release);
+        }
+    }
+    return rc;
+}
+
+static uint32_t __cdecl hook_ngx_release(void* handle) {
+    HookGuard guard;
+    if (guard.active) {
+        ngx_forget_handle(handle);
+    }
+    return g_orig_ngx_release(handle);
+}
+
+static UpscalerLiveState query_upscaler_live_state(bool* out_fg_active = nullptr) {
+    const uint64_t now = GetTickCount64();
+    const uint64_t rr_ms  = g_ngx.last_rr_eval_ms.load(std::memory_order_acquire);
+    const uint64_t sr_ms  = g_ngx.last_sr_eval_ms.load(std::memory_order_acquire);
+    const uint64_t fg_ms  = g_ngx.last_fg_eval_ms.load(std::memory_order_acquire);
+    const uint64_t unk_ms = g_ngx.last_unknown_eval_ms.load(std::memory_order_acquire);
+    const bool rr_active  = (g_ngx.rr_evals.load(std::memory_order_relaxed) > 0 && now >= rr_ms && (now - rr_ms) < 2500);
+    const bool sr_active  = (g_ngx.sr_evals.load(std::memory_order_relaxed) > 0 && now >= sr_ms && (now - sr_ms) < 2500);
+    const bool fg_active  = (g_ngx.fg_evals.load(std::memory_order_relaxed) > 0 && now >= fg_ms && (now - fg_ms) < 2500);
+    const bool unk_active = (g_ngx.unknown_evals.load(std::memory_order_relaxed) > 0 && now >= unk_ms && (now - unk_ms) < 2500);
+    if (out_fg_active) *out_fg_active = fg_active;
+
+    if (!g_ngx.hooked.load(std::memory_order_acquire)) {
+        return UpscalerLiveState::UnknownNoNgx;
+    }
+    if (rr_active) {
+        return UpscalerLiveState::DlssRrActive;
+    }
+    if (sr_active) {
+        const bool rr_was_tried =
+            g_ngx.rr_creates.load(std::memory_order_relaxed) > 0 ||
+            g_ngx.rr_create_fails.load(std::memory_order_relaxed) > 0 ||
+            g_ngx.rr_eval_fails.load(std::memory_order_relaxed) > 0 ||
+            g_ngx.dlssd_loaded.load(std::memory_order_relaxed);
+        return rr_was_tried ? UpscalerLiveState::DlssRrDrop : UpscalerLiveState::DlssSrOnly;
+    }
+    if (unk_active) {
+        return UpscalerLiveState::DlssLateAttach;
+    }
+    return UpscalerLiveState::IdleNoEvals;
+}
+
+static bool should_protect_sr_denoiser(const Config& cfg) {
+    if (!cfg.master_enable || !cfg.tune_sr_reflections || cfg.sr_denoiser_enable) return false;
+    if (!cfg.auto_protect_rr_fallback) return false;
+    const UpscalerLiveState st = query_upscaler_live_state();
+    // Only engage fallback protection when we have positive proof DLSS-SR is running instead of DLSS-RR
+    return (st == UpscalerLiveState::DlssRrDrop || st == UpscalerLiveState::DlssSrOnly);
+}
+
+static std::string get_rr_preset_env_label() {
+    char buf[64] = {};
+    DWORD n = GetEnvironmentVariableA("LARP_DLSS_RR_PRESET", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) {
+        return "Driver Default";
+    }
+    std::string s(buf, n);
+    if (s.size() == 1 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
+        char up = static_cast<char>(s[0] >= 'a' ? s[0] - 32 : s[0]);
+        return std::string("Preset ") + up;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
 // INI persistence
 // ---------------------------------------------------------------------------
 static char* trim_ws(char* s) {
@@ -511,12 +788,13 @@ static void save_config(const Config& c) {
     FILE* f = _wfopen(g_ini_path.c_str(), L"w");
     if (!f) return;
     fprintf(f, "[LarpRtUltra]\n");
-    fprintf(f, "ConfigVersion=3\n");
+    fprintf(f, "ConfigVersion=%d\n", kCurrentCfgVersion);
     fprintf(f, "MasterEnable=%d\n", c.master_enable ? 1 : 0);
     fprintf(f, "AutoApplyOnAttach=%d\n", c.auto_apply_on_attach ? 1 : 0);
     fprintf(f, "Preset=%d\n", c.active_preset);
     fprintf(f, "OverrideEngineSettings=%d\n", c.override_engine_settings ? 1 : 0);
     fprintf(f, "GiQuality=%d\n", c.gi_quality);
+    fprintf(f, "Q3ProbeMode=%d\n", c.q3_probe_mode);
     fprintf(f, "Q2HybridUpgrades=%d\n", c.q2_hybrid_upgrades ? 1 : 0);
     fprintf(f, "Q2Rtgi8pxProbes=%d\n", c.q2_rtgi_8px_probes ? 1 : 0);
     fprintf(f, "FixQ3NanBug=%d\n", c.fix_q3_nan_bug ? 1 : 0);
@@ -526,6 +804,7 @@ static void save_config(const Config& c) {
     fprintf(f, "LocalShadowQuality=%d\n", c.local_shadow_quality);
     fprintf(f, "RtDirShadows=%d\n", c.rt_dir_shadows);
     fprintf(f, "RtLocalShadows=%d\n", c.rt_local_shadows);
+    fprintf(f, "ShadowSoftShadows=%d\n", c.shadow_soft_shadows);
     fprintf(f, "RtLodLightShadows=%d\n", c.rt_lod_light_shadows ? 1 : 0);
     fprintf(f, "RtDynamicShadows=%d\n", c.rt_dynamic_shadows ? 1 : 0);
     fprintf(f, "KeepSoftShadowsSafe=%d\n", c.keep_soft_shadows_safe ? 1 : 0);
@@ -536,6 +815,7 @@ static void save_config(const Config& c) {
     fprintf(f, "DisableVrs=%d\n", c.disable_vrs ? 1 : 0);
     fprintf(f, "TuneSrReflections=%d\n", c.tune_sr_reflections ? 1 : 0);
     fprintf(f, "SrDenoiserEnable=%d\n", c.sr_denoiser_enable ? 1 : 0);
+    fprintf(f, "AutoProtectRrFallback=%d\n", c.auto_protect_rr_fallback ? 1 : 0);
     fprintf(f, "SrSpatialSteps=%d\n", c.sr_spatial_steps);
     fprintf(f, "SrTempSampleCap=%d\n", c.sr_temp_sample_cap);
     fprintf(f, "SrTemporalRamp=%.3f\n", static_cast<double>(c.sr_temporal_ramp));
@@ -562,12 +842,14 @@ static void save_config(const Config& c) {
 static void clamp_config(Config& c) {
     c.active_preset        = std::clamp(c.active_preset, 0, 4);
     c.gi_quality           = std::clamp(c.gi_quality, 0, 3);
+    c.q3_probe_mode        = std::clamp(c.q3_probe_mode, 0, 2);
     c.q3_nan_mode          = std::clamp(c.q3_nan_mode, 0, 1);
     c.bvh_quality          = std::clamp(c.bvh_quality, 0, 4);
     c.dir_shadow_quality   = std::clamp(c.dir_shadow_quality, 0, 3);
     c.local_shadow_quality = std::clamp(c.local_shadow_quality, 0, 3);
     c.rt_dir_shadows       = std::clamp(c.rt_dir_shadows, 1, 3);
-    c.rt_local_shadows     = std::clamp(c.rt_local_shadows, 1, 3);
+    c.rt_local_shadows     = std::clamp(c.rt_local_shadows, 0, 3);
+    c.shadow_soft_shadows  = std::clamp(c.shadow_soft_shadows, 0, 3);
     c.world_height_shadows = std::clamp(c.world_height_shadows, 0.0f, 3.0f);
     c.lod_scale            = std::clamp(c.lod_scale, 1.0f, 3.0f);
     c.tex_lod_scale        = std::clamp(c.tex_lod_scale, 1.0f, 2.0f);
@@ -594,11 +876,12 @@ static void load_config() {
     FILE* f = _wfopen(g_ini_path.c_str(), L"r");
     if (!f) {
         std::lock_guard<std::mutex> lk(g_cfg_mutex);
-        g_cfg = make_preset(Preset::PcUltraDlss);
+        g_cfg = make_preset(Preset::Max5090Rr);
         g_verbose_log.store(g_cfg.verbose_log, std::memory_order_relaxed);
+        save_config(g_cfg);
         return;
     }
-    Config c = make_preset(Preset::PcUltraDlss);
+    Config c = make_preset(Preset::Max5090Rr);
     int cfg_version = 1;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -617,6 +900,7 @@ static void load_config() {
         else if (strcmp(k, "Preset") == 0)                 c.active_preset = as_int();
         else if (strcmp(k, "OverrideEngineSettings") == 0) c.override_engine_settings = as_bool();
         else if (strcmp(k, "GiQuality") == 0)              c.gi_quality = as_int();
+        else if (strcmp(k, "Q3ProbeMode") == 0)            c.q3_probe_mode = as_int();
         else if (strcmp(k, "Q2HybridUpgrades") == 0)       c.q2_hybrid_upgrades = as_bool();
         else if (strcmp(k, "Q2Rtgi8pxProbes") == 0)        c.q2_rtgi_8px_probes = as_bool();
         else if (strcmp(k, "FixQ3NanBug") == 0)            c.fix_q3_nan_bug = as_bool();
@@ -626,6 +910,7 @@ static void load_config() {
         else if (strcmp(k, "LocalShadowQuality") == 0)     c.local_shadow_quality = as_int();
         else if (strcmp(k, "RtDirShadows") == 0)           c.rt_dir_shadows = as_int();
         else if (strcmp(k, "RtLocalShadows") == 0)         c.rt_local_shadows = as_int();
+        else if (strcmp(k, "ShadowSoftShadows") == 0)      c.shadow_soft_shadows = as_int();
         else if (strcmp(k, "RtLodLightShadows") == 0)      c.rt_lod_light_shadows = as_bool();
         else if (strcmp(k, "RtDynamicShadows") == 0)       c.rt_dynamic_shadows = as_bool();
         else if (strcmp(k, "KeepSoftShadowsSafe") == 0)    c.keep_soft_shadows_safe = as_bool();
@@ -636,6 +921,7 @@ static void load_config() {
         else if (strcmp(k, "DisableVrs") == 0)             c.disable_vrs = as_bool();
         else if (strcmp(k, "TuneSrReflections") == 0)      c.tune_sr_reflections = as_bool();
         else if (strcmp(k, "SrDenoiserEnable") == 0)       c.sr_denoiser_enable = as_bool();
+        else if (strcmp(k, "AutoProtectRrFallback") == 0)  c.auto_protect_rr_fallback = as_bool();
         else if (strcmp(k, "SrSpatialSteps") == 0)         c.sr_spatial_steps = as_int();
         else if (strcmp(k, "SrTempSampleCap") == 0)        c.sr_temp_sample_cap = as_int();
         else if (strcmp(k, "SrTemporalRamp") == 0)         c.sr_temporal_ramp = as_float();
@@ -659,18 +945,12 @@ static void load_config() {
     }
     fclose(f);
 
-    if (cfg_version < 3) {
-        // Migrate v1/v2 INI: disable auto-submit on load-in, migrate broken Q3 full-res SR -> clean Q2+ hybrid,
-        // and refresh new SR/ScreenProbes defaults for the active preset.
+    if (cfg_version < kCurrentCfgVersion) {
+        // Migrate v1-v3 INI to clean v4 defaults: block-free RT local shadows=0, auto-apply on launch,
+        // and clean 5090 DLSS-RR Pass-Through with live NGX auto-protection.
         bool prev_log = c.verbose_log;
-        int  prev_preset = std::clamp(c.active_preset, 0, 4);
-        if (prev_preset >= 0 && prev_preset <= 3) {
-            c = make_preset(static_cast<Preset>(prev_preset));
-        } else {
-            if (c.gi_quality == 3) c.gi_quality = 2;
-            c.q2_hybrid_upgrades = true;
-        }
-        c.auto_apply_on_attach = false;
+        c = make_preset(Preset::Max5090Rr);
+        c.auto_apply_on_attach = true;
         c.verbose_log = prev_log;
         save_config(c);
     }
@@ -833,13 +1113,41 @@ static void capture_stock_once(uintptr_t base) {
     }
 }
 
-// PERMANENT Q3 QNaN guard: NEVER restores degenerate [1,1,1,1] (even on Vanilla or unload!)
+// PERMANENT Q3 QNaN + Full-Res Direct SR Mode guard:
+// 1) NEVER restores degenerate [1,1,1,1] in Q3+0x60/+0x70/+0x80/+0x90/+0xA0 (even on Vanilla/unload!)
+// 2) Sets byte_146B4DF58 = 0 when active GI tier == 3 so SR takes the true full-res direct path
+//    (sub_143591060 + inline full-res E710/E720 + direct E210[0] read in sub_1404D6570) instead of
+//    running the half-res 2x upscaler (sub_143597640) on full-res buffers (which caused the 8x8 dot grid!).
 static void apply_q3_nan_guard(uintptr_t base, const Config& cfg) {
     if (!g_stock_ready.load(std::memory_order_acquire)) return;
     if (!cfg.fix_q3_nan_bug) return;
     const auto safe_vec = (cfg.q3_nan_mode == 1)
-        ? std::array<float, 4>{ 0.95f, 1.0f, 0.95f, 0.95f }
-        : std::array<float, 4>{ 0.75f, 1.0f, 0.75f, 0.75f };
+        ? std::array<float, 4>{ 0.75f, 1.0f, 0.75f, 0.75f }
+        : std::array<float, 4>{ 0.0f, 0.25f, 0.0f, 0.0f };
+
+    // Keep Q3 +0x60 and +0x70 non-degenerate [1.0, 2.0, 1.0, 1.0] (matching Q2 +0x60; avoids 1/epsilon spikes)
+    static constexpr float kSafeQ3Rough[4] = { 1.0f, 2.0f, 1.0f, 1.0f };
+    auto fix_rough_table = [&](uintptr_t off) {
+        float cur[4];
+        std::memcpy(cur, reinterpret_cast<const void*>(base + off), 16);
+        if (std::fabs(cur[1] - cur[0]) < 1e-4f) {
+            std::memcpy(reinterpret_cast<void*>(base + off), kSafeQ3Rough, 16);
+            g_stats.q3_nan_fixes.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    auto fix_rough_live = [&](uintptr_t off) {
+        float cur[4];
+        std::memcpy(cur, reinterpret_cast<const void*>(base + off), 16);
+        if (std::fabs(cur[1] - cur[0]) < 1e-4f && cur[0] > 0.5f) {
+            std::memcpy(reinterpret_cast<void*>(base + off), kSafeQ3Rough, 16);
+            g_stats.q3_nan_fixes.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    fix_rough_table(rva::kRtQualityQ3_60);
+    fix_rough_table(rva::kRtQualityQ3_70);
+    fix_rough_live(rva::kSrLiveDF70);
+    fix_rough_live(rva::kSrLiveDF80);
+    fix_rough_live(rva::kSrLiveDF90);
 
     auto fix_if_degenerate = [&](uintptr_t off) {
         float cur[4];
@@ -864,16 +1172,59 @@ static void apply_q3_nan_guard(uintptr_t base, const Config& cfg) {
     fix_live_if_nan_prone(rva::kSrLiveVec160);
     fix_live_if_nan_prone(rva::kSrLiveVec170);
     fix_live_if_nan_prone(rva::kSrLiveVec180);
+
+    // Sync byte_146B4DF58 to active GI tier: 0 = full-res direct SR (Q3), 1 = half-res 2x upscaler (Q0..Q2)
+    const int32_t active_gi = read_rel<int32_t>(base, rva::kSrActiveGiTier);
+    const uint8_t want_upscale = (active_gi == 3) ? 0u : 1u;
+    if (read_rel<uint8_t>(base, rva::kSrUpscaleMode) != want_upscale) {
+        write_rel<uint8_t>(base, rva::kSrUpscaleMode, want_upscale);
+    }
 }
 
-// Patch Q3's clean, bug-free upgrades into Q2 (0x06B4D960) while keeping clean half-res SR [1,1,1]
+// Configure Q3 table ScreenProbes density (+0x00/+0x04/+0x0C) & SR caps (+0x2C/+0x30/+0x38)
+// while keeping Q3's full-res SR (+0x20/+0x24/+0x28 = 0,0,0) intact!
+// Also resets sticky dword_146B4DC88 before re-init so sub_141EE7BC0 never stays trapped at 8px.
+static void apply_q3_table_tuning(uintptr_t base, const Config& cfg, bool reset_sticky_clamp) {
+    if (!g_stock_ready.load(std::memory_order_acquire)) return;
+    int32_t spacing = 8;
+    int32_t mult    = 1;
+    float   scale   = 4.0f;
+    if (cfg.master_enable) {
+        if (cfg.q3_probe_mode == 0) {
+            spacing = 32; mult = 4; scale = 2.0f;
+        } else if (cfg.q3_probe_mode == 1) {
+            spacing = 16; mult = 2; scale = 2.0f;
+        }
+    }
+    write_rel<int32_t>(base, rva::kRtQualityQ3_00, spacing);
+    write_rel<int32_t>(base, rva::kRtQualityQ3_04, mult);
+    write_rel<float>(base,   rva::kRtQualityQ3_0C, scale);
+
+    if (cfg.master_enable && cfg.tune_sr_reflections) {
+        const int32_t steps = cfg.sr_denoiser_enable ? cfg.sr_spatial_steps : 0;
+        write_rel<int32_t>(base, rva::kRtQualityQ3_2C, cfg.sr_temp_sample_cap);
+        write_rel<int32_t>(base, rva::kRtQualityQ3_30, cfg.sr_temp_sample_cap);
+        write_rel<int32_t>(base, rva::kRtQualityQ3_38, steps);
+    } else {
+        write_rel<int32_t>(base, rva::kRtQualityQ3_2C, 16);
+        write_rel<int32_t>(base, rva::kRtQualityQ3_30, 16);
+        write_rel<int32_t>(base, rva::kRtQualityQ3_38, 16);
+    }
+
+    if (reset_sticky_clamp) {
+        const int32_t target_clamp = (cfg.master_enable && cfg.gi_quality == 3) ? spacing : 32;
+        write_rel<int32_t>(base, rva::kRtgiProbeClamp, target_clamp);
+    }
+}
+
+// Patch Q3's clean upgrades into Q2 (0x06B4D960) while keeping Q2's stock [0.5,0.75] roughness
+// (overwriting Q2 +0x70 to [1.0,2.0] triggers bright 16x16 squares in Q2's half-res SR upscaler!).
 static void apply_q2_hybrid_table(uintptr_t base, const Config& cfg) {
     if (!g_stock_ready.load(std::memory_order_acquire)) return;
+    std::memcpy(reinterpret_cast<void*>(base + rva::kRtQualityQ2_70), g_stock.q2_rough70, 16);
     if (cfg.master_enable && cfg.q2_hybrid_upgrades) {
         write_rel<int32_t>(base, rva::kRtQualityQ2_40, 32); // SSR max march steps 24 -> 32
         write_rel<int32_t>(base, rva::kRtQualityQ2_F0, 32); // Radiance Cache world probe atlas 16 -> 32
-        static constexpr float kFullRough[4] = { 1.0f, 2.0f, 1.0f, 1.0f };
-        std::memcpy(reinterpret_cast<void*>(base + rva::kRtQualityQ2_70), kFullRough, 16);
 
         if (cfg.q2_rtgi_8px_probes) {
             write_rel<int32_t>(base, rva::kRtQualityQ2_00, 8);
@@ -890,26 +1241,40 @@ static void apply_q2_hybrid_table(uintptr_t base, const Config& cfg) {
         write_rel<float>(base,   rva::kRtQualityQ2_0C, g_stock.q2_scale);
         write_rel<int32_t>(base, rva::kRtQualityQ2_40, g_stock.q2_ssr_steps);
         write_rel<int32_t>(base, rva::kRtQualityQ2_F0, g_stock.q2_atlas_dim);
-        std::memcpy(reinterpret_cast<void*>(base + rva::kRtQualityQ2_70), g_stock.q2_rough70, 16);
     }
 }
 
 static void apply_sr_ram_tuning(uintptr_t base, const Config& cfg, bool in_reset_callback) {
     if (!g_stock_ready.load(std::memory_order_acquire)) return;
     if (cfg.master_enable && cfg.tune_sr_reflections) {
-        write_rel<uint8_t>(base, rva::kSrDenoiserEnable, cfg.sr_denoiser_enable ? 1u : 0u);
-        write_rel<int32_t>(base, rva::kSrSpatialSteps,   cfg.sr_denoiser_enable ? cfg.sr_spatial_steps : 0);
-        write_rel<int32_t>(base, rva::kSrTempSampleCap1, cfg.sr_temp_sample_cap);
-        write_rel<int32_t>(base, rva::kSrTempSampleCap2, cfg.sr_temp_sample_cap);
-        write_rel<float>(base,   rva::kSrTemporalRamp,   cfg.sr_temporal_ramp);
-        write_rel<float>(base,   rva::kSrMinBlendAlpha,  cfg.sr_min_blend_alpha);
+        const bool rr_protect = should_protect_sr_denoiser(cfg);
+        g_rr_fallback_protected.store(rr_protect, std::memory_order_release);
 
-        // 0x06B4DF00 is loaded as a 64-bit qword (2 floats) in sub_14358DF90 — write ONLY 8 bytes!
-        float alpha2[2];
-        for (int i = 0; i < 2; ++i) {
-            alpha2[i] = std::clamp(kStockSrMinAlpha2[i] * cfg.sr_min_alpha_scale, 0.005f, 0.50f);
+        if (rr_protect) {
+            // DLSS-RR dropped / not running -> auto-protect crisp SR denoiser so reflections stay clean
+            write_rel<uint8_t>(base, rva::kSrDenoiserEnable, 1u);
+            write_rel<int32_t>(base, rva::kSrSpatialSteps,   1);
+            write_rel<int32_t>(base, rva::kSrTempSampleCap1, 1);
+            write_rel<int32_t>(base, rva::kSrTempSampleCap2, 1);
+            write_rel<float>(base,   rva::kSrTemporalRamp,   2.0f);
+            write_rel<float>(base,   rva::kSrMinBlendAlpha,  0.25f);
+            float alpha2[2] = { kStockSrMinAlpha2[0] * 3.0f, kStockSrMinAlpha2[1] * 3.0f };
+            std::memcpy(reinterpret_cast<void*>(base + rva::kSrMinAlpha2), alpha2, 8);
+        } else {
+            write_rel<uint8_t>(base, rva::kSrDenoiserEnable, cfg.sr_denoiser_enable ? 1u : 0u);
+            write_rel<int32_t>(base, rva::kSrSpatialSteps,   cfg.sr_denoiser_enable ? cfg.sr_spatial_steps : 0);
+            write_rel<int32_t>(base, rva::kSrTempSampleCap1, cfg.sr_temp_sample_cap);
+            write_rel<int32_t>(base, rva::kSrTempSampleCap2, cfg.sr_temp_sample_cap);
+            write_rel<float>(base,   rva::kSrTemporalRamp,   cfg.sr_temporal_ramp);
+            write_rel<float>(base,   rva::kSrMinBlendAlpha,  cfg.sr_min_blend_alpha);
+
+            // 0x06B4DF00 is loaded as a 64-bit qword (2 floats) in sub_14358DF90 — write ONLY 8 bytes!
+            float alpha2[2];
+            for (int i = 0; i < 2; ++i) {
+                alpha2[i] = std::clamp(kStockSrMinAlpha2[i] * cfg.sr_min_alpha_scale, 0.005f, 0.50f);
+            }
+            std::memcpy(reinterpret_cast<void*>(base + rva::kSrMinAlpha2), alpha2, 8);
         }
-        std::memcpy(reinterpret_cast<void*>(base + rva::kSrMinAlpha2), alpha2, 8);
 
         float dist4[4];
         for (int i = 0; i < 4; ++i) {
@@ -917,7 +1282,7 @@ static void apply_sr_ram_tuning(uintptr_t base, const Config& cfg, bool in_reset
         }
         std::memcpy(reinterpret_cast<void*>(base + rva::kSrMaxTraceDist4), dist4, 16);
     } else {
-        // When disabled inside sr_init_reset, leave the tier-fresh spatial steps & sample caps untouched!
+        g_rr_fallback_protected.store(false, std::memory_order_release);
         if (!in_reset_callback) {
             write_rel<uint8_t>(base, rva::kSrDenoiserEnable, g_stock.sr_denoiser_enable);
             write_rel<int32_t>(base, rva::kSrSpatialSteps,   g_stock.sr_spatial_steps);
@@ -934,6 +1299,7 @@ static void apply_sr_ram_tuning(uintptr_t base, const Config& cfg, bool in_reset
 static void apply_all_ram_tuning(uintptr_t base, const Config& cfg) {
     if (!g_stock_ready.load(std::memory_order_acquire)) return;
     apply_q3_nan_guard(base, cfg);
+    apply_q3_table_tuning(base, cfg, false);
     apply_q2_hybrid_table(base, cfg);
     apply_sr_ram_tuning(base, cfg, false);
 
@@ -997,7 +1363,7 @@ static void restore_all_stock(uintptr_t base) {
 // ---------------------------------------------------------------------------
 // Settings block writer & safe SettingsManager submission
 // ---------------------------------------------------------------------------
-static void patch_settings_block(uint8_t* outer_block, const Config& cfg) {
+static void patch_settings_block(uint8_t* outer_block, const Config& cfg, int32_t override_gi_opt = -1) {
     auto put_i32 = [&](size_t off, int32_t v)  { std::memcpy(outer_block + off, &v, 4); };
     auto put_f32 = [&](size_t off, float v)    { std::memcpy(outer_block + off, &v, 4); };
     auto put_u8  = [&](size_t off, uint8_t v)  { outer_block[off] = v; };
@@ -1005,37 +1371,38 @@ static void patch_settings_block(uint8_t* outer_block, const Config& cfg) {
     int32_t cur_rt_local = 0;
     std::memcpy(&cur_rt_local, outer_block + set_off::kRtLocalShadows, 4);
 
-    put_i32(set_off::kGiQuality,          cfg.gi_quality);
+    const int32_t target_gi = (override_gi_opt >= 0) ? override_gi_opt : cfg.gi_quality;
+    put_i32(set_off::kGiQuality,          target_gi);
     put_i32(set_off::kBvhQuality,         cfg.bvh_quality);
     put_i32(set_off::kDirShadowQuality,   cfg.dir_shadow_quality);
     put_i32(set_off::kLocalShadowQuality, cfg.local_shadow_quality);
     put_i32(set_off::kRtDirShadows,       cfg.rt_dir_shadows);
 
     // CRITICAL SAFETY GUARD: sub_145B28160 allocates qword_1484CEA58 ONCE at boot
-    // (1 slot when rt_local_shadows==0, 33 slots when >0). Flipping 0 -> >0 live
-    // causes sub_144EAB820 to index past the 1-slot pool (instant 0xC0000005 CTD).
+    // (1 slot when rt_local_shadows==0, 33 slots when >0). Flipping 0 -> >0 live crashes!
+    // Flipping >0 -> 0 (down to clean Low) is safe because the 33-slot pool is already allocated.
     if (cur_rt_local > 0) {
-        const int32_t safe_local = std::clamp(cfg.rt_local_shadows, 1, 3);
+        const int32_t safe_local = std::clamp(cfg.rt_local_shadows, 0, 3);
         put_i32(set_off::kRtLocalShadows,    safe_local);
-        put_u8 (set_off::kRtLodLightShadows, cfg.rt_lod_light_shadows ? 1u : 0u);
-        put_u8 (set_off::kRtDynamicShadows,  cfg.rt_dynamic_shadows ? 1u : 0u);
+        put_u8 (set_off::kRtLodLightShadows, (safe_local > 0 && cfg.rt_lod_light_shadows) ? 1u : 0u);
+    } else {
+        put_i32(set_off::kRtLocalShadows,    0);
+        put_u8 (set_off::kRtLodLightShadows, 0u);
     }
+    put_u8(set_off::kRtDynamicShadows, cfg.rt_dynamic_shadows ? 1u : 0u);
 
-    if (cfg.keep_soft_shadows_safe) {
-        put_i32(set_off::kShadowSoftShadows, 0);
-    }
+    const int32_t target_soft = cfg.keep_soft_shadows_safe ? 0 : std::clamp(cfg.shadow_soft_shadows, 0, 3);
+    put_i32(set_off::kShadowSoftShadows,  target_soft);
     put_f32(set_off::kWorldHeightShadow,  cfg.world_height_shadows);
     put_f32(set_off::kLodScale,           cfg.lod_scale);
     put_f32(set_off::kTexLodScaleGlobal,  cfg.tex_lod_scale);
     put_f32(set_off::kManualMipBias,      cfg.manual_mip_bias);
-    if (cfg.disable_vrs) {
-        put_u8(set_off::kVrsEnabled, 0u);
-    }
+    put_u8 (set_off::kVrsEnabled,         cfg.disable_vrs ? 0u : 1u);
 }
 
 // Returns: 1 = submitted & accepted (or unchanged), 0 = manager busy (retry next frame), -1 = disabled/invalid
-static int try_submit_settings_on_render_thread(uintptr_t base, const Config& cfg) {
-    if (!cfg.master_enable || !cfg.override_engine_settings) return -1;
+static int try_submit_settings_on_render_thread(uintptr_t base, const Config& cfg, bool is_vanilla_revert) {
+    if (!is_vanilla_revert && (!cfg.master_enable || !cfg.override_engine_settings)) return -1;
     uintptr_t mgr = get_settings_manager(base);
     if (!mgr) return 0;
 
@@ -1047,10 +1414,29 @@ static int try_submit_settings_on_render_thread(uintptr_t base, const Config& cf
         uint8_t block[kSettingsBlockSize];
         std::memcpy(block, reinterpret_cast<const void*>(mgr + mgr_off::kCurrentBlock), kSettingsBlockSize);
 
-        // Ensure Q3 QNaN guard & Q2+ hybrid table are live BEFORE triggering any frame reset
+        int32_t cur_gi = -1;
+        std::memcpy(&cur_gi, block + set_off::kGiQuality, 4);
+
+        // Ensure Q3 QNaN guard, Q3 probe table (plus sticky DC88 clamp reset) & Q2+ hybrid table are live BEFORE frame reset
         apply_q3_nan_guard(base, cfg);
+        apply_q3_table_tuning(base, cfg, true);
         apply_q2_hybrid_table(base, cfg);
-        patch_settings_block(block, cfg);
+
+        // If user changed Q2/Q3 table parameters (e.g. Q3 32px/16px/8px ScreenProbes) while ALREADY on that tier,
+        // bounce GI tier (Q3 -> Q2 -> Q3 or Q2 -> Q1 -> Q2) so SettingsManager triggers a clean probe re-init!
+        int32_t override_gi = -1;
+        if (!is_vanilla_revert && g_q2_bounce_needed.load(std::memory_order_acquire) &&
+            ((cur_gi == 2 && cfg.gi_quality == 2) || (cur_gi == 3 && cfg.gi_quality == 3))) {
+            override_gi = (cur_gi == 3) ? 2 : 1;
+            g_q2_bounce_needed.store(false, std::memory_order_release);
+            g_q2_bounce_return.store(true, std::memory_order_release);
+            log_line("RT table changed while already on Q%d — bouncing Q%d -> Q%d -> Q%d for clean probe re-init",
+                     cur_gi, cur_gi, override_gi, cur_gi);
+        } else {
+            g_q2_bounce_needed.store(false, std::memory_order_release);
+        }
+
+        patch_settings_block(block, cfg, override_gi);
 
         uintptr_t vtable = *reinterpret_cast<const uintptr_t*>(mgr);
         if (vtable < 0x10000) return -1;
@@ -1060,8 +1446,10 @@ static int try_submit_settings_on_render_thread(uintptr_t base, const Config& cf
         const uint8_t changed = fn_set(mgr, block);
         if (changed != 0) {
             g_stats.mgr_submits.fetch_add(1, std::memory_order_relaxed);
-            log_line("Submitted engine settings via SettingsManager (gi=%d q2hyb=%d bvh=%d sun=%d lod=%.2f tex=%.2f mip=%.2f)",
-                     cfg.gi_quality, cfg.q2_hybrid_upgrades ? 1 : 0, cfg.bvh_quality, cfg.dir_shadow_quality,
+            log_line("Submitted engine settings via SettingsManager (gi=%d q2hyb=%d 8px=%d bvh=%d sun=%d rtloc=%d lod=%.2f tex=%.2f mip=%.2f)",
+                     (override_gi >= 0 ? override_gi : cfg.gi_quality),
+                     cfg.q2_hybrid_upgrades ? 1 : 0, cfg.q2_rtgi_8px_probes ? 1 : 0,
+                     cfg.bvh_quality, cfg.dir_shadow_quality, cfg.rt_local_shadows,
                      static_cast<double>(cfg.lod_scale), static_cast<double>(cfg.tex_lod_scale),
                      static_cast<double>(cfg.manual_mip_bias));
         } else {
@@ -1082,7 +1470,10 @@ static bool seh_capture_telemetry(uintptr_t base, LiveTelemetry* out) {
         t.q2_ssr_steps         = read_rel<int32_t>(base, rva::kRtQualityQ2_40);
         t.q2_atlas_dim         = read_rel<int32_t>(base, rva::kRtQualityQ2_F0);
         t.q2_rtgi_spacing      = read_rel<int32_t>(base, rva::kRtQualityQ2_00);
+        t.live_rtgi_spacing    = read_rel<int32_t>(base, rva::kRtgiActiveSpacing);
         t.sr_denoiser_on       = read_rel<uint8_t>(base, rva::kSrDenoiserEnable);
+        t.sr_upscale_mode      = read_rel<uint8_t>(base, rva::kSrUpscaleMode);
+        t.sr_active_gi_tier    = read_rel<int32_t>(base, rva::kSrActiveGiTier);
         t.sr_spatial_steps     = read_rel<int32_t>(base, rva::kSrSpatialSteps);
         t.sr_temp_cap1         = read_rel<int32_t>(base, rva::kSrTempSampleCap1);
         t.sr_temporal_ramp     = read_rel<float>(base, rva::kSrTemporalRamp);
@@ -1150,12 +1541,20 @@ static void __fastcall hook_sr_frame_update() {
             capture_stock_once(base);
             const uint32_t frame = g_stats.frames_seen.fetch_add(1, std::memory_order_relaxed);
             static uint32_t s_applied_gen = 0;
+            static Config   s_cached_cfg{};
             const uint32_t gen = g_cfg_generation.load(std::memory_order_acquire);
 
             if (gen != s_applied_gen) {
-                Config cfg = snapshot_config();
-                apply_all_ram_tuning(base, cfg);
+                s_cached_cfg = snapshot_config();
+                apply_all_ram_tuning(base, s_cached_cfg);
                 s_applied_gen = gen;
+            } else {
+                // Re-enforce Q3 full-res direct SR mode (byte_146B4DF58) and SR RAM tuning every frame
+                // because timecycle (sub_1415EB440) can rewrite SR globals on weather/time changes.
+                apply_q3_nan_guard(base, s_cached_cfg);
+                if (s_cached_cfg.master_enable && s_cached_cfg.tune_sr_reflections) {
+                    apply_sr_ram_tuning(base, s_cached_cfg, false);
+                }
             }
 
             if (frame == 120 && !g_did_auto_submit.exchange(true, std::memory_order_acq_rel)) {
@@ -1165,15 +1564,26 @@ static void __fastcall hook_sr_frame_update() {
                 }
             }
 
-            if (g_req_submit_settings.load(std::memory_order_acquire)) {
+            if (g_q2_bounce_return.load(std::memory_order_acquire)) {
                 Config cfg = snapshot_config();
-                const int rc = try_submit_settings_on_render_thread(base, cfg);
+                const int rc = try_submit_settings_on_render_thread(base, cfg, false);
                 if (rc != 0) {
-                    // Clear on both success (1) and disabled/invalid (-1) so request never stays latched!
+                    g_q2_bounce_return.store(false, std::memory_order_release);
+                    if (rc > 0) apply_all_ram_tuning(base, cfg);
+                }
+            } else if (g_req_submit_vanilla.load(std::memory_order_acquire)) {
+                Config van = make_preset(Preset::Vanilla);
+                const int rc = try_submit_settings_on_render_thread(base, van, true);
+                if (rc != 0) {
+                    g_req_submit_vanilla.store(false, std::memory_order_release);
+                    if (rc > 0) apply_all_ram_tuning(base, van);
+                }
+            } else if (g_req_submit_settings.load(std::memory_order_acquire)) {
+                Config cfg = snapshot_config();
+                const int rc = try_submit_settings_on_render_thread(base, cfg, false);
+                if (rc != 0) {
                     g_req_submit_settings.store(false, std::memory_order_release);
-                    if (rc > 0) {
-                        apply_all_ram_tuning(base, cfg);
-                    }
+                    if (rc > 0) apply_all_ram_tuning(base, cfg);
                 }
             }
 
@@ -1192,21 +1602,19 @@ static void __fastcall hook_sr_init_reset(int64_t a1) {
     if (guard.active && base) {
         capture_stock_once(base);
         cfg = snapshot_config();
-        // Patch Q3 QNaN guard & Q2+ hybrid table BEFORE original reads unk_146B4D760[q]
         apply_q3_nan_guard(base, cfg);
+        apply_q3_table_tuning(base, cfg, true);
         apply_q2_hybrid_table(base, cfg);
     }
 
     g_orig_sr_init_reset(a1);
 
     if (guard.active && base) {
-        // Refresh true tier-native stock spatial steps & sample caps that original just wrote
         if (g_stock_ready.load(std::memory_order_acquire)) {
             g_stock.sr_spatial_steps = read_rel<int32_t>(base, rva::kSrSpatialSteps);
             g_stock.sr_temp_cap1     = read_rel<int32_t>(base, rva::kSrTempSampleCap1);
             g_stock.sr_temp_cap2     = read_rel<int32_t>(base, rva::kSrTempSampleCap2);
         }
-        // Re-apply SR denoiser clarity overrides AFTER original overwrites E030, DF18, DF1C, DF28, E160..E180
         apply_q3_nan_guard(base, cfg);
         apply_sr_ram_tuning(base, cfg, true);
         g_stats.sr_resets_reapplied.fetch_add(1, std::memory_order_relaxed);
@@ -1214,8 +1622,36 @@ static void __fastcall hook_sr_init_reset(int64_t a1) {
     }
 }
 
-// Called inside sub_1422434A0 on update thread right AFTER larp's frame_settings_mgr_apply hook.
-// Defeats larp's (default: Low) clamp so BVH Quality 4 persists across every Apply!
+// Pre-hook on SR_Destroy (0x0358D170): prevents heap double-free when Q3 full-res SR
+// aliases E640[i] == E680[i] and E660[i] == E6A0[i] during frame reset or shutdown.
+static int64_t __fastcall hook_sr_destroy() {
+    HookGuard guard;
+    if (guard.active) {
+        const uintptr_t base = g_game_base.load(std::memory_order_acquire);
+        if (base) {
+            auto* bufA  = reinterpret_cast<uint64_t*>(base + rva::kSrTileBufA);
+            auto* viewA = reinterpret_cast<uint64_t*>(base + rva::kSrTileViewA);
+            auto* bufB  = reinterpret_cast<uint64_t*>(base + rva::kSrTileBufB);
+            auto* viewB = reinterpret_cast<uint64_t*>(base + rva::kSrTileViewB);
+            int cleared = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (bufA[i] != 0 && bufA[i] == bufB[i]) {
+                    bufA[i] = 0;
+                    ++cleared;
+                }
+                if (viewA[i] != 0 && viewA[i] == viewB[i]) {
+                    viewA[i] = 0;
+                    ++cleared;
+                }
+            }
+            if (cleared > 0) {
+                log_line("SR_Destroy double-free guard: cleared %d aliased Q3 tile pointer(s)", cleared);
+            }
+        }
+    }
+    return g_orig_sr_destroy();
+}
+
 static void __fastcall hook_bvh_set_global(int32_t quality) {
     HookGuard guard;
     if (guard.active) {
@@ -1229,8 +1665,6 @@ static void __fastcall hook_bvh_set_global(int32_t quality) {
     g_orig_bvh_set_global(quality);
 }
 
-// Called on reset/update thread via sub_1456F6CC0 -> sub_140BFB0B0(bvh_quality).
-// Ensures BVH pool/buffer allocation ALSO receives BVH Quality 4 even when larp clamped block[0x4F8] to 0!
 static int64_t __fastcall hook_bvh_pool_init(uint32_t quality) {
     HookGuard guard;
     if (guard.active) {
@@ -1261,7 +1695,7 @@ static int64_t __fastcall hook_bvh_apply_wrap() {
 }
 
 // ---------------------------------------------------------------------------
-// Background hook installer & clean teardown (never runs under OS Loader Lock)
+// Background hook installer (game hooks + _nvngx.dll monitor) & clean teardown
 // ---------------------------------------------------------------------------
 struct HookSpec {
     const char*    name;
@@ -1271,6 +1705,48 @@ struct HookSpec {
     void*          detour;
     void**         orig;
 };
+
+static bool try_install_ngx_hooks() {
+    if (g_ngx.hooked.load(std::memory_order_acquire)) return true;
+    if (GetModuleHandleW(L"nvngx_dlssd.dll") != nullptr) {
+        g_ngx.dlssd_loaded.store(true, std::memory_order_release);
+    }
+    HMODULE ngx = GetModuleHandleW(L"_nvngx.dll");
+    if (!ngx) ngx = GetModuleHandleW(L"nvngx.dll");
+    if (!ngx) return false;
+
+    void* p_create = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_CreateFeature"));
+    void* p_eval   = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_EvaluateFeature"));
+    void* p_rel    = reinterpret_cast<void*>(GetProcAddress(ngx, "NVSDK_NGX_D3D12_ReleaseFeature"));
+    if (!p_create || !p_eval || !p_rel) return false;
+
+    if (MH_CreateHook(p_create, reinterpret_cast<void*>(hook_ngx_create), reinterpret_cast<void**>(&g_orig_ngx_create)) != MH_OK) {
+        return false;
+    }
+    if (MH_CreateHook(p_eval, reinterpret_cast<void*>(hook_ngx_evaluate), reinterpret_cast<void**>(&g_orig_ngx_evaluate)) != MH_OK) {
+        MH_RemoveHook(p_create);
+        return false;
+    }
+    if (MH_CreateHook(p_rel, reinterpret_cast<void*>(hook_ngx_release), reinterpret_cast<void**>(&g_orig_ngx_release)) != MH_OK) {
+        MH_RemoveHook(p_create);
+        MH_RemoveHook(p_eval);
+        return false;
+    }
+
+    if (MH_QueueEnableHook(p_create) != MH_OK ||
+        MH_QueueEnableHook(p_eval)   != MH_OK ||
+        MH_QueueEnableHook(p_rel)    != MH_OK ||
+        MH_ApplyQueued()             != MH_OK) {
+        MH_RemoveHook(p_create);
+        MH_RemoveHook(p_eval);
+        MH_RemoveHook(p_rel);
+        return false;
+    }
+
+    g_ngx.hooked.store(true, std::memory_order_release);
+    log_line("NGX monitor armed on _nvngx.dll (live DLSS-RR / DLSS-SR / DLSS-FG detection active)");
+    return true;
+}
 
 static void teardown_hooks_safely() {
     if (g_shutting_down.exchange(true, std::memory_order_acq_rel)) return;
@@ -1283,7 +1759,9 @@ static void teardown_hooks_safely() {
     }
 
     const uintptr_t base = g_game_base.load(std::memory_order_acquire);
-    if (g_hooks_installed.exchange(0, std::memory_order_acq_rel) > 0) {
+    const bool any_hooks = (g_hooks_installed.exchange(0, std::memory_order_acq_rel) > 0) ||
+                           g_ngx.hooked.exchange(false, std::memory_order_acq_rel);
+    if (any_hooks) {
         MH_DisableHook(MH_ALL_HOOKS);
         for (int i = 0; i < 200 && g_in_hook.load(std::memory_order_acquire) > 0; ++i) {
             Sleep(1);
@@ -1302,26 +1780,37 @@ static void on_destroy_device(reshade::api::device*) {
 }
 
 static DWORD WINAPI install_hooks_worker(LPVOID) {
-    static constexpr uint8_t kProlSrFrame[] = { 0x56, 0x53, 0x48, 0x83, 0xEC, 0x28 };
-    static constexpr uint8_t kProlSrInit[]  = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41 };
-    static constexpr uint8_t kProlBvhWrap[] = { 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x00, 0x00, 0x00 };
-    static constexpr uint8_t kProlBvhSet[]  = { 0x89, 0x0D, 0x66, 0x65, 0xC0, 0x00, 0xC3 };
-    static constexpr uint8_t kProlBvhPool[] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53 };
+    static constexpr uint8_t kProlSrFrame[]   = { 0x56, 0x53, 0x48, 0x83, 0xEC, 0x28 };
+    static constexpr uint8_t kProlSrInit[]    = { 0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41 };
+    static constexpr uint8_t kProlSrDestroy[] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28 };
+    static constexpr uint8_t kProlBvhWrap[]   = { 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x27, 0x00, 0x00, 0x00 };
+    static constexpr uint8_t kProlBvhSet[]    = { 0x89, 0x0D, 0x66, 0x65, 0xC0, 0x00, 0xC3 };
+    static constexpr uint8_t kProlBvhPool[]   = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53 };
 
     const HookSpec specs[] = {
-        { "sr_frame_update", rva::kFnSrFrameUpdate, kProlSrFrame, sizeof(kProlSrFrame), reinterpret_cast<void*>(hook_sr_frame_update), reinterpret_cast<void**>(&g_orig_sr_frame_update) },
-        { "sr_init_reset",   rva::kFnSrInitReset,   kProlSrInit,  sizeof(kProlSrInit),  reinterpret_cast<void*>(hook_sr_init_reset),   reinterpret_cast<void**>(&g_orig_sr_init_reset)   },
-        { "bvh_apply_wrap",  rva::kFnBvhApplyWrap,  kProlBvhWrap, sizeof(kProlBvhWrap), reinterpret_cast<void*>(hook_bvh_apply_wrap),  reinterpret_cast<void**>(&g_orig_bvh_apply_wrap)  },
-        { "bvh_set_global",  rva::kFnBvhSetGlobal,  kProlBvhSet,  sizeof(kProlBvhSet),  reinterpret_cast<void*>(hook_bvh_set_global),  reinterpret_cast<void**>(&g_orig_bvh_set_global)  },
-        { "bvh_pool_init",   rva::kFnBvhPoolInit,   kProlBvhPool, sizeof(kProlBvhPool), reinterpret_cast<void*>(hook_bvh_pool_init),   reinterpret_cast<void**>(&g_orig_bvh_pool_init)   },
+        { "sr_frame_update", rva::kFnSrFrameUpdate, kProlSrFrame,   sizeof(kProlSrFrame),   reinterpret_cast<void*>(hook_sr_frame_update), reinterpret_cast<void**>(&g_orig_sr_frame_update) },
+        { "sr_init_reset",   rva::kFnSrInitReset,   kProlSrInit,    sizeof(kProlSrInit),    reinterpret_cast<void*>(hook_sr_init_reset),   reinterpret_cast<void**>(&g_orig_sr_init_reset)   },
+        { "sr_destroy",      rva::kFnSrDestroy,     kProlSrDestroy, sizeof(kProlSrDestroy), reinterpret_cast<void*>(hook_sr_destroy),      reinterpret_cast<void**>(&g_orig_sr_destroy)      },
+        { "bvh_apply_wrap",  rva::kFnBvhApplyWrap,  kProlBvhWrap,   sizeof(kProlBvhWrap),   reinterpret_cast<void*>(hook_bvh_apply_wrap),  reinterpret_cast<void**>(&g_orig_bvh_apply_wrap)  },
+        { "bvh_set_global",  rva::kFnBvhSetGlobal,  kProlBvhSet,    sizeof(kProlBvhSet),    reinterpret_cast<void*>(hook_bvh_set_global),  reinterpret_cast<void**>(&g_orig_bvh_set_global)  },
+        { "bvh_pool_init",   rva::kFnBvhPoolInit,   kProlBvhPool,   sizeof(kProlBvhPool),   reinterpret_cast<void*>(hook_bvh_pool_init),   reinterpret_cast<void**>(&g_orig_bvh_pool_init)   },
     };
+
+    if (MH_Initialize() != MH_OK) {
+        set_status("MinHook initialization failed.");
+        return 0;
+    }
 
     uintptr_t base = 0;
     uint32_t  size = 0;
     while (!g_stop_thread.load(std::memory_order_acquire)) {
-        base = find_target_module(&size);
-        if (base != 0) break;
-        Sleep(200);
+        // Attach NGX monitor as early as _nvngx.dll appears (before first CreateFeature!)
+        try_install_ngx_hooks();
+        if (base == 0) {
+            base = find_target_module(&size);
+            if (base != 0) break;
+        }
+        Sleep(10);
     }
     if (base == 0 || g_stop_thread.load(std::memory_order_acquire)) return 0;
 
@@ -1337,16 +1826,12 @@ static DWORD WINAPI install_hooks_worker(LPVOID) {
         }
     }
 
-    if (MH_Initialize() != MH_OK) {
-        set_status("MinHook initialization failed.");
-        return 0;
-    }
-
-    // Capture stock values & immediately arm Q3 QNaN guard + Q2+ hybrid table before enabling hooks
+    // Capture stock values & immediately arm Q3 QNaN/table tuning & Q2+ hybrid table
     capture_stock_once(base);
     {
         Config cfg = snapshot_config();
         apply_q3_nan_guard(base, cfg);
+        apply_q3_table_tuning(base, cfg, true);
         apply_q2_hybrid_table(base, cfg);
     }
 
@@ -1355,28 +1840,40 @@ static DWORD WINAPI install_hooks_worker(LPVOID) {
         MH_STATUS st = MH_CreateHook(reinterpret_cast<void*>(base + s.rva_off), s.detour, s.orig);
         if (st != MH_OK) {
             set_status("MH_CreateHook failed for %s (%d)", s.name, static_cast<int>(st));
-            MH_Uninitialize();
+            return 0;
+        }
+        if (MH_QueueEnableHook(reinterpret_cast<void*>(base + s.rva_off)) != MH_OK) {
+            set_status("MH_QueueEnableHook failed for %s", s.name);
             return 0;
         }
         ++placed;
     }
 
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-        set_status("MH_EnableHook failed.");
-        MH_Uninitialize();
+    if (MH_ApplyQueued() != MH_OK) {
+        set_status("MH_ApplyQueued failed.");
         return 0;
     }
 
     g_hooks_installed.store(placed, std::memory_order_release);
-    set_status("Active (%d/5 hooks armed, base 0x%llX, Q2+ hybrid & Q3 NaN guard armed)",
-               placed, static_cast<unsigned long long>(base));
-    log_line("Installed %d/5 hooks at base 0x%llX (size 0x%X)",
+    set_status("Active (%d/6 game hooks armed, Q2+/Q3 NaN & SR_Destroy double-free guards ready)", placed);
+    log_line("Installed %d/6 game hooks at base 0x%llX (size 0x%X)",
              placed, static_cast<unsigned long long>(base), size);
+
+    // Continue watching for _nvngx.dll / nvngx_dlssd.dll (often loads 3-10s after D3D12CreateDevice)
+    for (int i = 0; i < 1200 && !g_stop_thread.load(std::memory_order_acquire); ++i) {
+        if (GetModuleHandleW(L"nvngx_dlssd.dll") != nullptr) {
+            g_ngx.dlssd_loaded.store(true, std::memory_order_release);
+        }
+        if (try_install_ngx_hooks() && g_ngx.dlssd_loaded.load(std::memory_order_relaxed)) {
+            break;
+        }
+        Sleep(50);
+    }
     return 0;
 }
 
 // ---------------------------------------------------------------------------
-// ReShade ImGui Overlay
+// ReShade ImGui Overlay — Crystal-Clear Dashboard + Simple Controls
 // ---------------------------------------------------------------------------
 static const char* quality_label(int q) {
     switch (q) {
@@ -1389,111 +1886,292 @@ static const char* quality_label(int q) {
     }
 }
 
+static bool engine_settings_match_live(const Config& cfg, const LiveTelemetry& t) {
+    if (!t.valid) return true;
+    if (!cfg.master_enable || !cfg.override_engine_settings) return true;
+    if (t.active_gi_quality != cfg.gi_quality) return false;
+    if (t.active_bvh_quality != cfg.bvh_quality) return false;
+    if (t.active_dir_shadow != cfg.dir_shadow_quality) return false;
+    if (t.active_local_shadow != cfg.local_shadow_quality) return false;
+    if (t.active_rt_dir != cfg.rt_dir_shadows) return false;
+    const int32_t want_soft = cfg.keep_soft_shadows_safe ? 0 : cfg.shadow_soft_shadows;
+    if (t.active_soft_shadow != want_soft) return false;
+    const int32_t boot_local = g_boot_rt_local_shadows.load(std::memory_order_acquire);
+    const int32_t want_local = (boot_local == 0) ? 0 : cfg.rt_local_shadows;
+    if (t.active_rt_local != want_local) return false;
+    if (cfg.disable_vrs && t.active_vrs != 0) return false;
+    return true;
+}
+
 static void draw_rt_ultra_overlay(reshade::api::effect_runtime*) {
-    std::string status;
+    const ImVec4 kGreen (0.30f, 0.95f, 0.45f, 1.0f);
+    const ImVec4 kCyan  (0.35f, 0.85f, 1.00f, 1.0f);
+    const ImVec4 kYellow(1.00f, 0.82f, 0.25f, 1.0f);
+    const ImVec4 kRed   (1.00f, 0.32f, 0.32f, 1.0f);
+    const ImVec4 kMuted (0.65f, 0.68f, 0.72f, 1.0f);
+
+    LiveTelemetry t{};
     {
-        std::lock_guard<std::mutex> lk(g_status_mutex);
-        status = g_status_msg;
+        std::lock_guard<std::mutex> lk(g_telem_mutex);
+        t = g_telem;
     }
+    Config cfgSnap = snapshot_config();
 
     const int hooks = g_hooks_installed.load(std::memory_order_acquire);
-    ImGui::TextColored(hooks == 5 ? ImVec4(0.35f, 0.95f, 0.45f, 1.0f) : ImVec4(1.0f, 0.80f, 0.30f, 1.0f),
-                       "Status: %s", status.c_str());
-    ImGui::TextDisabled("Zero D3D12/DXGI hooks — compatible with larp-hdr & larp-weather-fix.");
-    ImGui::TextDisabled("Tip: Set LARP_RT_POSITIONS_MB=2048 (and LARP_DLSS_RR_PRESET=E for DLSS-RR) in launcher switches.");
+    if (hooks != 6) {
+        std::string status;
+        {
+            std::lock_guard<std::mutex> lk(g_status_mutex);
+            status = g_status_msg;
+        }
+        ImGui::TextColored(kYellow, "Status: %s", status.c_str());
+        ImGui::Separator();
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. LIVE STATUS DASHBOARD (Plain English, Instant At-A-Glance)
+    // -----------------------------------------------------------------------
+    bool fg_active = false;
+    const UpscalerLiveState up_state = query_upscaler_live_state(&fg_active);
+    const std::string rr_preset_str = get_rr_preset_env_label();
+
+    ImGui::TextUnformatted("LIVE STATUS");
     ImGui::Separator();
 
+    // Line A: DLSS Ray Reconstruction status
+    switch (up_state) {
+        case UpscalerLiveState::DlssRrActive:
+            ImGui::TextColored(kGreen, "[OK]   DLSS Ray Reconstruction: ACTIVE & WORKING  (Model %s, %llu frames%s)",
+                               rr_preset_str.c_str(),
+                               static_cast<unsigned long long>(g_ngx.rr_evals.load(std::memory_order_relaxed)),
+                               fg_active ? ", DLSS-FG ON" : "");
+            break;
+        case UpscalerLiveState::DlssRrDrop:
+            ImGui::TextColored(kRed, "[WARN] DLSS Ray Reconstruction: FELL BACK TO DLSS-SR!  (RR failed or lost G-buffer)");
+            break;
+        case UpscalerLiveState::DlssSrOnly:
+            ImGui::TextColored(kCyan, "[INFO] Upscaler: DLSS Super Resolution  (Ray Reconstruction is OFF%s)",
+                               fg_active ? ", DLSS-FG ON" : "");
+            break;
+        case UpscalerLiveState::DlssLateAttach:
+            ImGui::TextColored(kYellow, "[INFO] DLSS Active (attached after init — toggle Upscaler Mode once in F10 to read RR vs SR%s)",
+                               g_ngx.dlssd_loaded.load(std::memory_order_relaxed) ? "; dlssd.dll loaded" : "");
+            break;
+        case UpscalerLiveState::IdleNoEvals:
+            ImGui::TextColored(kMuted, "[WAIT] DLSS / NGX Monitor Armed — waiting for in-game frame...");
+            break;
+        case UpscalerLiveState::UnknownNoNgx:
+        default:
+            ImGui::TextColored(kMuted, "[INFO] Upscaler: FSR or Native TAA  (NVIDIA NGX / DLSS not loaded)");
+            break;
+    }
+
+    // Line B: Base Game Reflection Denoiser status
+    if (t.valid) {
+        // Line B: Base Game Reflection Denoiser status
+        const bool prot = g_rr_fallback_protected.load(std::memory_order_acquire);
+        if (t.sr_denoiser_on == 0 && t.sr_spatial_steps == 0) {
+            if (up_state == UpscalerLiveState::DlssRrActive ||
+                up_state == UpscalerLiveState::IdleNoEvals ||
+                up_state == UpscalerLiveState::DlssLateAttach) {
+                ImGui::TextColored(kYellow, "[RAW]  Base-Game Reflection Denoiser: BYPASSED  (Experimental raw 1-spp — can look grainy/smeary before DLSS-RR)");
+            } else {
+                ImGui::TextColored(kRed, "[WARN] Base-Game Reflection Denoiser: OFF while DLSS-RR is NOT active! (Reflections will look noisy)");
+            }
+        } else if (prot) {
+            ImGui::TextColored(kYellow, "[SAFE] Base-Game Reflection Denoiser: AUTO-PROTECTED ON  (RR isn't active, preventing raw noise)");
+        } else if (t.sr_spatial_steps <= 2) {
+            ImGui::TextColored(kGreen, "[OK]   Base-Game Reflection Denoiser: CRISP (ATrous=%d, Ramp=%.1f, MinA=%.2f — prevents 1-spp speckle before DLSS-RR)",
+                               t.sr_spatial_steps, static_cast<double>(t.sr_temporal_ramp), static_cast<double>(t.sr_min_blend));
+        } else {
+            ImGui::TextColored(kYellow, "[NOTE] Base-Game Reflection Denoiser: HEAVY (ATrous=%d, Ramp=%.1f — higher blur / GPU cost)",
+                               t.sr_spatial_steps, static_cast<double>(t.sr_temporal_ramp));
+        }
+
+        // Line C: Shadows status
+        const int32_t boot_local = g_boot_rt_local_shadows.load(std::memory_order_acquire);
+        if (boot_local == 0 && cfgSnap.rt_local_shadows > 0 && cfgSnap.master_enable) {
+            ImGui::TextColored(kYellow, "[BOOT] RT Local Shadows: Low (booted at 0 -> 1-slot pool). Set rt_local_shadows = ultra in F10 & restart once!");
+        } else {
+            ImGui::TextColored(kGreen, "[OK]   Shadows: RT Sun=%s | RT Local=%s | Soft=%s | Sun Atlas=%s",
+                               quality_label(t.active_rt_dir), quality_label(t.active_rt_local),
+                               quality_label(t.active_soft_shadow), quality_label(t.active_dir_shadow));
+        }
+
+        if (t.active_gi_quality == 3) {
+            const bool direct_ok = (t.sr_upscale_mode == 0);
+            ImGui::TextColored(direct_ok ? kGreen : kYellow,
+                               "[Q3]   GI & Reflections: FULL-RES SR + %dpx RTGI  (SR Mode: %s | QNaN + SR_Destroy guards)",
+                               t.live_rtgi_spacing,
+                               direct_ok ? "FULL-RES DIRECT (DF58=0)" : "HALF-RES UPSCALER (DF58=1!)");
+        } else if (t.active_gi_quality == 2) {
+            ImGui::TextColored(kCyan, "[Q2+]  GI & Reflections: High+ Q2 Hybrid  (SSR=%d, Atlas=%d, RTGI=%dpx probes)",
+                               t.q2_ssr_steps, t.q2_atlas_dim, t.q2_rtgi_spacing);
+        } else {
+            ImGui::TextColored(kYellow, "[NOTE] GI & Reflections: Stock %s  (Engine settings not applied yet — click a profile below!)",
+                               quality_label(t.active_gi_quality));
+        }
+
+        // Line D: Active RT / Shadow / LOD summary
+        const bool in_sync = engine_settings_match_live(cfgSnap, t);
+        ImGui::TextColored(in_sync ? kCyan : kYellow,
+                           "Active: BVH=%s | Sun=%s | Local=%s | VRS=%s | LOD=%.2fx | Tex=%.2fx | Mip=%+.2f",
+                           quality_label(t.active_bvh_quality),
+                           quality_label(t.active_dir_shadow),
+                           quality_label(t.active_local_shadow),
+                           t.active_vrs ? "ON" : "OFF",
+                           static_cast<double>(t.active_lod_scale),
+                           static_cast<double>(t.active_tex_lod_scale),
+                           static_cast<double>(t.active_mip_bias));
+    } else {
+        ImGui::TextDisabled("Waiting for render loop telemetry...");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // -----------------------------------------------------------------------
+    // 2. ONE-CLICK PROFILES (Applies BOTH RAM + Engine Settings immediately!)
+    // -----------------------------------------------------------------------
     bool ram_dirty = false;
     bool engine_apply_requested = false;
+    bool vanilla_apply_requested = false;
+    bool q2_table_changed = false;
     bool save_ini = false;
     Config cfgCopy{};
 
-    // One-click presets
-    if (ImGui::CollapsingHeader("One-Click Presets", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::TextUnformatted("ONE-CLICK PROFILES (Applies RT, Shadows, Denoiser & LODs Immediately)");
+    {
         std::lock_guard<std::mutex> lk(g_cfg_mutex);
-        auto preset_btn = [&](const char* label, Preset p) {
+        auto preset_btn = [&](const char* label, Preset p, const char* tip) {
             const bool active = (g_cfg.active_preset == static_cast<int>(p));
-            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.28f, 1.0f));
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.28f, 1.0f));
             if (ImGui::Button(label)) {
-                bool prev_log  = g_cfg.verbose_log;
-                bool prev_auto = g_cfg.auto_apply_on_attach;
+                bool prev_log   = g_cfg.verbose_log;
+                bool prev_auto  = g_cfg.auto_apply_on_attach;
+                bool prev_8px   = g_cfg.q2_rtgi_8px_probes;
+                bool prev_hyb   = g_cfg.q2_hybrid_upgrades;
+                int  prev_q3pm  = g_cfg.q3_probe_mode;
                 g_cfg = make_preset(p);
                 g_cfg.verbose_log          = prev_log;
                 g_cfg.auto_apply_on_attach = prev_auto;
                 ram_dirty = true;
                 save_ini  = true;
+                if (p == Preset::Vanilla) {
+                    vanilla_apply_requested = true;
+                } else {
+                    engine_apply_requested = true;
+                    if (g_cfg.q2_rtgi_8px_probes != prev_8px ||
+                        g_cfg.q2_hybrid_upgrades != prev_hyb ||
+                        g_cfg.q3_probe_mode      != prev_q3pm) {
+                        q2_table_changed = true;
+                    }
+                }
             }
             if (active) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered() && tip) {
+                ImGui::SetTooltip("%s", tip);
+            }
         };
 
-        preset_btn("Vanilla (Stock)", Preset::Vanilla);
+        preset_btn("True Max Fast (Q3 SR + 32px)", Preset::Max5090Rr,
+                   "Recommended Maximum Quality + High FPS: True Full-Res Q3 Reflections (direct DF58=0, zero squares/purple) with 32px RTGI ScreenProbes (avoids Q3's 16x 8px probe FPS cliff!), Hidden BVH Tier 4, Ultra RT Sun/Local/Soft Shadows, Crisp 2-pass SR Denoiser.");
         ImGui::SameLine();
-        preset_btn("PC Ultra (DLSS Crisp)", Preset::PcUltraDlss);
+        preset_btn("True Max Ultra (Q3 SR + 16px)", Preset::Max5090Sr,
+                   "Heavier RTGI: True Full-Res Q3 Reflections (direct DF58=0) + 16px RTGI ScreenProbes (4x denser RTGI than Q2, 4x faster than native 8px Q3), Hidden BVH Tier 4, Ultra Shadows.");
         ImGui::SameLine();
-        preset_btn("PC Ultra+ Max (5090)", Preset::PcUltraMax);
+        preset_btn("Q2+ Hybrid (Clean)", Preset::BalancedUltra,
+                   "Half-res Q2 SR (stock [0.5,0.75] roughness so zero squares), SSR=32, Atlas=32, 32px RTGI, BVH Tier 4, Ultra Shadows.");
         ImGui::SameLine();
-        preset_btn("DLSS-RR Pass-Through", Preset::DlssRrClean);
+        preset_btn("Vanilla (Stock)", Preset::Vanilla,
+                   "Reverts both live RAM tuning and Engine Settings back to vanilla stock for clean A/B comparison.");
 
-        ImGui::TextDisabled("Presets apply live RAM clarity immediately (zero hitch). Click 'Apply Engine Settings' below for High+ Q2 / BVH 4 / 4K shadows.");
-        ImGui::TextDisabled("DLSS-RR Pass-Through: Cuts SR temporal cap/ramp, bypasses ATrous, and tightens ScreenProbes + RTGI for NVIDIA RR.");
+        ImGui::Spacing();
+
+        // Direct Q3 ScreenProbes density selector (instant Q3->Q2->Q3 bounce on click!)
+        const char* probe_modes[] = {
+            "32px Fast (Full-Res Q3 SR + Q2 RTGI speed)",
+            "16px Ultra (Full-Res Q3 SR + 4x RTGI density)",
+            "8px Native Q3 (16x probe tiles — very heavy!)"
+        };
+        if (ImGui::Combo("Q3 RTGI ScreenProbes", &g_cfg.q3_probe_mode, probe_modes, 3)) {
+            g_cfg.master_enable = true;
+            g_cfg.override_engine_settings = true;
+            g_cfg.gi_quality = 3;
+            g_cfg.active_preset = static_cast<int>(Preset::Custom);
+            q2_table_changed = true;
+            engine_apply_requested = true;
+            ram_dirty = true;
+            save_ini = true;
+        }
+
+        // -------------------------------------------------------------------
+        // 3. SIMPLE ESSENTIALS (Clean Controls — No Jargon, No Experimental Traps)
+        // -------------------------------------------------------------------
+        bool bypass_denoiser = !g_cfg.sr_denoiser_enable;
+        if (ImGui::Checkbox("Experimental: Bypass Base-Game Reflection Denoiser (Raw 1-spp)", &bypass_denoiser)) {
+            g_cfg.master_enable = true;
+            g_cfg.tune_sr_reflections = true;
+            g_cfg.sr_denoiser_enable = !bypass_denoiser;
+            if (bypass_denoiser) {
+                g_cfg.sr_spatial_steps   = 0;
+                g_cfg.sr_temp_sample_cap = 1;
+                g_cfg.sr_temporal_ramp   = 1.5f;
+                g_cfg.sr_min_blend_alpha = 0.30f;
+                g_cfg.sr_min_alpha_scale = 4.0f;
+            } else {
+                g_cfg.sr_spatial_steps   = 2;
+                g_cfg.sr_temp_sample_cap = 2;
+                g_cfg.sr_temporal_ramp   = 3.0f;
+                g_cfg.sr_min_blend_alpha = 0.15f;
+                g_cfg.sr_min_alpha_scale = 2.0f;
+            }
+            g_cfg.active_preset = static_cast<int>(Preset::Custom);
+            ram_dirty = true;
+            save_ini  = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Auto-protect if RR drops", &g_cfg.auto_protect_rr_fallback)) {
+            ram_dirty = true;
+            save_ini  = true;
+        }
+
+        if (ImGui::Checkbox("Auto-Apply on Game Launch", &g_cfg.auto_apply_on_attach)) {
+            save_ini = true;
+        }
+        ImGui::SameLine();
+        const bool needs_sync = t.valid && !engine_settings_match_live(g_cfg, t);
+        if (needs_sync) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.50f, 0.08f, 1.0f));
+        if (ImGui::Button(needs_sync ? "Apply Engine Settings Now (Out of Sync!)" : "Re-Apply Engine Settings")) {
+            g_cfg.master_enable = true;
+            g_cfg.override_engine_settings = true;
+            engine_apply_requested = true;
+            ram_dirty = true;
+            save_ini  = true;
+        }
+        if (needs_sync) ImGui::PopStyleColor();
+
+        if (ImGui::SliderFloat("Object LOD Distance", &g_cfg.lod_scale, 1.0f, 3.0f, "%.2fx")) {
+            g_cfg.active_preset = static_cast<int>(Preset::Custom);
+            ram_dirty = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+        if (ImGui::SliderFloat("Texture LOD Distance", &g_cfg.tex_lod_scale, 1.0f, 2.0f, "%.2fx")) {
+            g_cfg.active_preset = static_cast<int>(Preset::Custom);
+            ram_dirty = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
         if (save_ini) cfgCopy = g_cfg;
     }
 
-    // Live telemetry readout
-    if (ImGui::CollapsingHeader("Live In-Memory Engine Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
-        LiveTelemetry t{};
-        {
-            std::lock_guard<std::mutex> lk(g_telem_mutex);
-            t = g_telem;
-        }
-        if (!t.valid) {
-            ImGui::TextDisabled("Waiting for render loop...");
-        } else {
-            ImGui::Text("GI / SR Tier:  %-14s   Q2+ Hybrid: SSR=%d Atlas=%d GI=%dpx",
-                        quality_label(t.active_gi_quality), t.q2_ssr_steps, t.q2_atlas_dim, t.q2_rtgi_spacing);
-            if (t.active_gi_quality == 3) {
-                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
-                                   "WARN: Tier 3 (Full-Res SR) causes 8x8 car/glass grid & double-free — switch to Tier 2 (High+ Hybrid) & Apply!");
-            }
-            ImGui::Text("BVH Quality:   %-14s   Sun Shadows: %s   Local: %s   Soft: %d",
-                        quality_label(t.active_bvh_quality), quality_label(t.active_dir_shadow),
-                        quality_label(t.active_local_shadow), t.active_soft_shadow);
-            ImGui::Text("RT Shadows:    Sun=%d  Local=%d  LOD=%u  Dyn=%u   Height=%.2f   VRS=%u",
-                        t.active_rt_dir, t.active_rt_local, t.active_rt_lod_light, t.active_rt_dyn,
-                        static_cast<double>(t.active_height_shadow), t.active_vrs);
-            ImGui::Text("LOD / Sharp:   lod_scale=%.2f   tex_lod=%.2f (%.2fx dist)   mip_bias=%+.2f",
-                        static_cast<double>(t.active_lod_scale),
-                        static_cast<double>(t.active_tex_lod_scale),
-                        static_cast<double>(t.active_tex_lod_scale * t.active_tex_lod_scale),
-                        static_cast<double>(t.active_mip_bias));
-            ImGui::Separator();
-            const bool vec160_ok = std::fabs(t.sr_vec160_1 - t.sr_vec160_0) >= 1e-4f;
-            ImGui::Text("SR Denoiser:   %s   ATrous=%d   Cap=%d   Ramp=%.1f   MinA=%.2f   Dist=[%.0f,%.0f]",
-                        t.sr_denoiser_on ? "ON" : "BYPASS (RR)",
-                        t.sr_spatial_steps, t.sr_temp_cap1,
-                        static_cast<double>(t.sr_temporal_ramp), static_cast<double>(t.sr_min_blend),
-                        static_cast<double>(t.sr_trace_dist0), static_cast<double>(t.sr_trace_dist1));
-            ImGui::TextColored(vec160_ok ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f) : ImVec4(1.0f, 0.30f, 0.30f, 1.0f),
-                               "SR Q3 Guard:   vec160=[%.2f, %.2f] (%s)   QNaN fixes=%u",
-                               static_cast<double>(t.sr_vec160_0), static_cast<double>(t.sr_vec160_1),
-                               vec160_ok ? "FINITE OK" : "DEGENERATE!",
-                               g_stats.q3_nan_fixes.load(std::memory_order_relaxed));
-            ImGui::Text("RTGI Probes:   ScreenHyst=%.3f (wt=%.1f)   CacheHyst=%.3f   Passes=%d (2x%d)   Batch=%u",
-                        static_cast<double>(t.rtgi_screen_hyst), static_cast<double>(t.rtgi_screen_wt),
-                        static_cast<double>(t.rtgi_hyst1), t.rtgi_iters * 2, t.rtgi_iters, t.rtgi_batch);
-            ImGui::Text("RT Local Shd:  Blend=%.2f   CascadeBias=[%.2f, %.2f, %.2f, %.2f]",
-                        static_cast<double>(t.rt_local_b1),
-                        static_cast<double>(t.cascade_bias[0]), static_cast<double>(t.cascade_bias[1]),
-                        static_cast<double>(t.cascade_bias[2]), static_cast<double>(t.cascade_bias[3]));
-            ImGui::TextDisabled("Activity: mgrSubmits=%u  bvhSet=%u  bvhPool=%u  sysApplies=%u  resetReapplies=%u  pending=%u/%u",
-                                g_stats.mgr_submits.load(), g_stats.bvh_overrides.load(),
-                                g_stats.bvh_pool_overrides.load(), g_stats.sys_applies.load(),
-                                g_stats.sr_resets_reapplied.load(), t.mgr_pending, t.mgr_restart);
-        }
-    }
+    ImGui::Spacing();
 
-    // Engine Quality & Geometry Settings (requires Apply button -> SettingsManager)
-    if (ImGui::CollapsingHeader("PC Ultra+ Engine Settings (Frame Reset / SettingsManager)")) {
+    // -----------------------------------------------------------------------
+    // 4. ADVANCED TUNING & RAW TELEMETRY (Collapsed by Default)
+    // -----------------------------------------------------------------------
+    if (ImGui::CollapsingHeader("Advanced Tuning & Raw Engine Telemetry")) {
         std::lock_guard<std::mutex> lk(g_cfg_mutex);
         auto mark_custom_click = [&]() {
             g_cfg.active_preset = static_cast<int>(Preset::Custom);
@@ -1505,135 +2183,140 @@ static void draw_rt_ultra_overlay(reshade::api::effect_runtime*) {
             ram_dirty = true;
         };
 
-        if (ImGui::Checkbox("Master Enable", &g_cfg.master_enable)) mark_custom_click();
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Auto-Apply on Launch", &g_cfg.auto_apply_on_attach)) save_ini = true;
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Override Engine Settings", &g_cfg.override_engine_settings)) mark_custom_click();
+        if (ImGui::TreeNode("Engine Settings (Requires Apply)")) {
+            if (ImGui::Checkbox("Master Enable", &g_cfg.master_enable)) mark_custom_click();
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Override Engine Settings", &g_cfg.override_engine_settings)) mark_custom_click();
 
-        if (ImGui::SliderInt("GI & SR Tier (2=Clean High+ Hybrid [Recommended])", &g_cfg.gi_quality, 0, 3)) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (g_cfg.gi_quality == 3) {
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
-                               "WARNING: Tier 3 full-res SR triggers 8x8 car/glass grid & SR_Destroy double-free in this build!");
-        }
-        if (ImGui::Checkbox("Q2+ Hybrid Upgrades (Q3 SSR=32, Atlas=32, Full Roughness)", &g_cfg.q2_hybrid_upgrades)) mark_custom_click();
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Q2+ 8px RTGI ScreenProbes (4x GI density)", &g_cfg.q2_rtgi_8px_probes)) mark_custom_click();
-
-        if (ImGui::Checkbox("Permanent Q3 QNaN Guard", &g_cfg.fix_q3_nan_bug)) mark_custom_click();
-        ImGui::SameLine();
-        const char* nan_modes[] = { "Q1 Proven [0.75..1.0]", "Max Range [0.95..1.0]" };
-        if (ImGui::Combo("##q3nan", &g_cfg.q3_nan_mode, nan_modes, 2)) mark_custom_click();
-
-        if (ImGui::SliderInt("BVH Quality (4=Hidden PC Ultra+ 1.0x HD)", &g_cfg.bvh_quality, 0, 4)) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("Sun Shadow Atlas (3=4096x16384)", &g_cfg.dir_shadow_quality, 0, 3)) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("Local Shadow Pool (3=1024)", &g_cfg.local_shadow_quality, 0, 3)) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("RT Sun Shadows", &g_cfg.rt_dir_shadows, 1, 3)) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-
-        const int32_t boot_rt_local = g_boot_rt_local_shadows.load(std::memory_order_acquire);
-        if (boot_rt_local == 0) {
-            ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.35f, 1.0f),
-                               "RT Local Shadows: Locked at 0 (pool allocated once at boot; select Ray Tracing: Ultra in launcher)");
-        } else {
-            if (ImGui::SliderInt("RT Local Shadows", &g_cfg.rt_local_shadows, 1, 3)) mark_custom_drag();
+            if (ImGui::SliderInt("GI & SR Tier (3=Full-Res Q3, 2=Q2+ Hybrid)", &g_cfg.gi_quality, 0, 3)) mark_custom_drag();
             if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-            if (ImGui::Checkbox("RT Distant/LOD Shadows", &g_cfg.rt_lod_light_shadows)) mark_custom_click();
+            if (g_cfg.gi_quality == 3) {
+                ImGui::TextColored(kCyan, "Tier 3 (Full-Res SR + 8px RTGI): QNaN + full-res direct SR (DF58=0) + SR_Destroy guards armed");
+            }
+            if (ImGui::Checkbox("Q2+ Hybrid Upgrades (SSR=32, Atlas=32, Full Roughness)", &g_cfg.q2_hybrid_upgrades)) {
+                mark_custom_click();
+                q2_table_changed = true;
+            }
+            if (ImGui::Checkbox("Experimental: 8px RTGI ScreenProbes (can overflow 65,535 groups at 4K on stock larp)", &g_cfg.q2_rtgi_8px_probes)) {
+                mark_custom_click();
+                q2_table_changed = true;
+            }
+            if (ImGui::Checkbox("Permanent Q3 QNaN & Full-Res Direct Guard", &g_cfg.fix_q3_nan_bug)) mark_custom_click();
             ImGui::SameLine();
-            if (ImGui::Checkbox("RT Dynamic Shadows", &g_cfg.rt_dynamic_shadows)) mark_custom_click();
-            ImGui::SameLine();
+            const char* nan_modes[] = { "Q2 Proven [0.00..0.25]", "Q1 Range [0.75..1.00]" };
+            if (ImGui::Combo("##q3nan", &g_cfg.q3_nan_mode, nan_modes, 2)) mark_custom_click();
+
+            if (ImGui::SliderInt("BVH Quality (4=PC Ultra+ 1.0x HD)", &g_cfg.bvh_quality, 0, 4)) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("Sun Shadow Atlas (3=4096x16384)", &g_cfg.dir_shadow_quality, 0, 3)) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("Local Shadow Pool (3=1024)", &g_cfg.local_shadow_quality, 0, 3)) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("RT Sun Shadows (3=Ultra, Clean)", &g_cfg.rt_dir_shadows, 1, 3)) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            const int32_t boot_rt_local = g_boot_rt_local_shadows.load(std::memory_order_acquire);
+            if (boot_rt_local == 0) {
+                ImGui::TextColored(kYellow, "RT Local Shadows: Booted at Low (0 -> 1-slot pool; set ultra in F10 & restart once to unlock)");
+            } else {
+                if (ImGui::SliderInt("RT Local Shadows (3=Ultra)", &g_cfg.rt_local_shadows, 0, 3)) mark_custom_drag();
+                if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+                if (ImGui::Checkbox("RT Distant/LOD Shadows", &g_cfg.rt_lod_light_shadows)) mark_custom_click();
+                ImGui::SameLine();
+                if (ImGui::Checkbox("RT Dynamic Shadows", &g_cfg.rt_dynamic_shadows)) mark_custom_click();
+            }
+            if (ImGui::SliderInt("Soft Shadows (3=Ultra; clean on 1.2.4.2)", &g_cfg.shadow_soft_shadows, 0, 3)) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::Checkbox("Legacy 1.2.2/1.2.3 Workaround: Force Soft Shadows = Low", &g_cfg.keep_soft_shadows_safe)) mark_custom_click();
+            if (ImGui::SliderFloat("World Height Shadows (0..3)", &g_cfg.world_height_shadows, 0.0f, 3.0f, "%.2f")) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("Manual Texture Mip Bias", &g_cfg.manual_mip_bias, -2.0f, 0.0f, "%+.2f")) mark_custom_drag();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::Checkbox("Disable Variable-Rate Shading (VRS=0)", &g_cfg.disable_vrs)) mark_custom_click();
+
+            if (ImGui::Button("Apply Custom Engine Settings")) {
+                engine_apply_requested = true;
+                ram_dirty = true;
+                save_ini  = true;
+            }
+            ImGui::TreePop();
         }
-        if (ImGui::Checkbox("Keep Soft Shadows=0", &g_cfg.keep_soft_shadows_safe)) mark_custom_click();
 
-        if (ImGui::SliderFloat("World Height Shadows (0..3)", &g_cfg.world_height_shadows, 0.0f, 3.0f, "%.2f")) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("Object LOD Scale (live, stock 0.75-1.0)", &g_cfg.lod_scale, 1.0f, 3.0f, "%.2f")) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("Texture LOD Scale (live, squared!)", &g_cfg.tex_lod_scale, 1.0f, 2.0f, "%.2f")) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("Manual Texture Mip Bias", &g_cfg.manual_mip_bias, -2.0f, 0.0f, "%+.2f")) mark_custom_drag();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::Checkbox("Disable Variable-Rate Shading (VRS=0)", &g_cfg.disable_vrs)) mark_custom_click();
+        if (ImGui::TreeNode("Live SR / RTGI / Shadow Denoiser Sliders")) {
+            auto mark_ram = [&]() {
+                g_cfg.active_preset = static_cast<int>(Preset::Custom);
+                ram_dirty = true;
+            };
+            if (ImGui::Checkbox("Tune Stochastic Reflections (SR)", &g_cfg.tune_sr_reflections)) { mark_ram(); save_ini = true; }
+            if (ImGui::SliderInt("SR Spatial ATrous Steps (0=Off, 1-2=Crisp, 4=Stock)", &g_cfg.sr_spatial_steps, 0, 16)) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("SR Temporal Sample Cap (1=RR Clean, 2=Stock)", &g_cfg.sr_temp_sample_cap, 1, 16)) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("SR Temporal Ramp Frames (1.0=RR, 8.0=Stock)", &g_cfg.sr_temporal_ramp, 1.0f, 16.0f, "%.1f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("SR Min Blend Alpha (0.40=RR, 0.05=Stock)", &g_cfg.sr_min_blend_alpha, 0.02f, 0.75f, "%.2f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("SR Min Alpha Pair Multiplier", &g_cfg.sr_min_alpha_scale, 0.5f, 8.0f, "%.2fx")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("SR Max Trace Distance Multiplier (stock 75/150m)", &g_cfg.sr_trace_dist_scale, 0.5f, 4.0f, "%.2fx")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
 
-        ImGui::Spacing();
-        const bool can_apply = (g_cfg.master_enable && g_cfg.override_engine_settings);
-        if (!can_apply) ImGui::BeginDisabled();
-        if (ImGui::Button("Apply Engine Settings Now (Triggers Safe Frame Reset if Needed)")) {
-            engine_apply_requested = true;
-            ram_dirty = true;
-            save_ini  = true;
+            ImGui::Separator();
+            if (ImGui::Checkbox("Tune RTGI ScreenProbes & Radiance Cache", &g_cfg.tune_rtgi_probes)) { mark_ram(); save_ini = true; }
+            if (ImGui::SliderFloat("RTGI ScreenProbes Hysteresis (0.80=RR, 0.995=Stock)", &g_cfg.rtgi_screen_hyst, 0.65f, 0.995f, "%.3f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("RTGI ScreenProbes Filter Weight (2.5=RR, 8.0=Stock)", &g_cfg.rtgi_screen_weight, 1.0f, 12.0f, "%.1f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("RTGI Cache Primary Hysteresis", &g_cfg.rtgi_hysteresis1, 0.70f, 0.995f, "%.3f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("RTGI Cache Secondary Hysteresis", &g_cfg.rtgi_hysteresis2, 0.70f, 0.99f, "%.3f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderFloat("RTGI Cache Tertiary Hysteresis", &g_cfg.rtgi_hysteresis3, 0.70f, 0.99f, "%.3f")) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("RTGI Cache Update Iters (2xN passes/frame)", &g_cfg.rtgi_update_iters, 1, 4)) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+            if (ImGui::SliderInt("RTGI Cache Update Batch (stock 8)", &g_cfg.rtgi_update_batch, 4, 32)) mark_ram();
+            if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
+
+            ImGui::Separator();
+            if (ImGui::Checkbox("Tighten Far Cascade Shadow Depth Bias", &g_cfg.tighten_cascade_bias)) { mark_ram(); save_ini = true; }
+            if (ImGui::Checkbox("Verbose Logging (larp-rt-ultra.log)", &g_cfg.verbose_log)) {
+                g_verbose_log.store(g_cfg.verbose_log, std::memory_order_relaxed);
+                save_ini = true;
+            }
+            ImGui::TreePop();
         }
-        if (!can_apply) ImGui::EndDisabled();
-        if (save_ini) cfgCopy = g_cfg;
-    }
 
-    // Instant Live RT Denoiser & Clarity Sliders (Zero Reset!)
-    if (ImGui::CollapsingHeader("Instant Live RT Denoiser & Clarity Tuning (Zero Hitch)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        std::lock_guard<std::mutex> lk(g_cfg_mutex);
-        auto mark_ram = [&]() {
-            g_cfg.active_preset = static_cast<int>(Preset::Custom);
-            ram_dirty = true;
-        };
-
-        if (ImGui::Checkbox("Tune Stochastic Reflections (SR)", &g_cfg.tune_sr_reflections)) { mark_ram(); save_ini = true; }
-        ImGui::Indent();
-        if (ImGui::Checkbox("SR Built-in Denoiser (UNCHECK for DLSS-RR Pass-Through)", &g_cfg.sr_denoiser_enable)) { mark_ram(); save_ini = true; }
-        if (ImGui::SliderInt("SR Spatial ATrous Steps (0=Off, 1-2=Crisp, 4=Stock)", &g_cfg.sr_spatial_steps, 0, 16)) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("SR Temporal Sample Cap (1=RR Clean, 2=Stock Q2)", &g_cfg.sr_temp_sample_cap, 1, 16)) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("SR Temporal Ramp Frames (stock 8.0, 1.0=RR Clean)", &g_cfg.sr_temporal_ramp, 1.0f, 16.0f, "%.1f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("SR Min Blend Alpha (stock 0.05, 0.40=RR Clean)", &g_cfg.sr_min_blend_alpha, 0.02f, 0.75f, "%.2f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("SR Min Alpha Pair Multiplier (stock 1.0x)", &g_cfg.sr_min_alpha_scale, 0.5f, 8.0f, "%.2fx")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("SR Max Trace Distance Multiplier (stock 1.0x = 75/150m)", &g_cfg.sr_trace_dist_scale, 0.5f, 4.0f, "%.2fx")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        ImGui::Unindent();
-
-        ImGui::Separator();
-        if (ImGui::Checkbox("Tune RTGI ScreenProbes & Radiance Cache", &g_cfg.tune_rtgi_probes)) { mark_ram(); save_ini = true; }
-        ImGui::Indent();
-        if (ImGui::SliderFloat("RTGI ScreenProbes Hysteresis (stock 0.995, 0.80=RR)", &g_cfg.rtgi_screen_hyst, 0.65f, 0.995f, "%.3f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RTGI ScreenProbes Filter Weight (stock 8.0, 2.5=RR)", &g_cfg.rtgi_screen_weight, 1.0f, 12.0f, "%.1f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RTGI Cache Primary Hysteresis (stock 0.995)", &g_cfg.rtgi_hysteresis1, 0.70f, 0.995f, "%.3f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RTGI Cache Secondary Hysteresis (stock 0.95)", &g_cfg.rtgi_hysteresis2, 0.70f, 0.99f, "%.3f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RTGI Cache Tertiary Hysteresis (stock 0.95)", &g_cfg.rtgi_hysteresis3, 0.70f, 0.99f, "%.3f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("RTGI Cache Update Iters (stock 1 -> 2xN passes/frame)", &g_cfg.rtgi_update_iters, 1, 4)) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderInt("RTGI Cache Update Batch (stock 8)", &g_cfg.rtgi_update_batch, 4, 32)) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        ImGui::Unindent();
-
-        ImGui::Separator();
-        if (ImGui::Checkbox("Tune RT Local Shadow Denoiser", &g_cfg.tune_rt_local_shadows)) { mark_ram(); save_ini = true; }
-        ImGui::Indent();
-        if (ImGui::SliderFloat("RT Local Shadow Blend 1 (stock 1.0)", &g_cfg.rt_local_blend1, 0.25f, 1.0f, "%.2f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RT Local Shadow Base 1 (stock 0.25)", &g_cfg.rt_local_blend_base1, 0.05f, 1.0f, "%.2f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        if (ImGui::SliderFloat("RT Local Shadow Base 2 (stock 0.75)", &g_cfg.rt_local_blend_base2, 0.10f, 1.0f, "%.2f")) mark_ram();
-        if (ImGui::IsItemDeactivatedAfterEdit()) save_ini = true;
-        ImGui::Unindent();
-
-        ImGui::Separator();
-        if (ImGui::Checkbox("Tighten Far Cascade Shadow Depth Bias ([0.5, 0.85, 1.0, 1.35])", &g_cfg.tighten_cascade_bias)) {
-            mark_ram();
-            save_ini = true;
-        }
-        if (ImGui::Checkbox("Verbose Logging (larp-rt-ultra.log)", &g_cfg.verbose_log)) {
-            g_verbose_log.store(g_cfg.verbose_log, std::memory_order_relaxed);
-            save_ini = true;
+        if (ImGui::TreeNode("Raw Engine & NGX Telemetry")) {
+            ImGui::Text("NGX Hooks: %s | dlssd.dll: %s | RR creates=%u evals=%llu fails=%u/%u | SR evals=%llu | FG evals=%llu",
+                        g_ngx.hooked.load() ? "YES" : "NO",
+                        g_ngx.dlssd_loaded.load() ? "LOADED" : "no",
+                        g_ngx.rr_creates.load(),
+                        static_cast<unsigned long long>(g_ngx.rr_evals.load()),
+                        g_ngx.rr_create_fails.load(), g_ngx.rr_eval_fails.load(),
+                        static_cast<unsigned long long>(g_ngx.sr_evals.load()),
+                        static_cast<unsigned long long>(g_ngx.fg_evals.load()));
+            if (t.valid) {
+                const bool vec160_ok = std::fabs(t.sr_vec160_1 - t.sr_vec160_0) >= 1e-4f;
+                ImGui::Text("SR RAM: den=%u df58=%u(gi=%d) ATrous=%d Cap=%d Ramp=%.1f MinA=%.2f Dist=[%.0f,%.0f] vec160=[%.2f,%.2f](%s)",
+                            t.sr_denoiser_on, t.sr_upscale_mode, t.sr_active_gi_tier,
+                            t.sr_spatial_steps, t.sr_temp_cap1,
+                            static_cast<double>(t.sr_temporal_ramp), static_cast<double>(t.sr_min_blend),
+                            static_cast<double>(t.sr_trace_dist0), static_cast<double>(t.sr_trace_dist1),
+                            static_cast<double>(t.sr_vec160_0), static_cast<double>(t.sr_vec160_1),
+                            vec160_ok ? "OK" : "NaN!");
+                ImGui::Text("RTGI RAM: ScreenHyst=%.3f wt=%.1f CacheHyst=%.3f Passes=%d Batch=%u | CascadeBias=[%.2f,%.2f,%.2f,%.2f]",
+                            static_cast<double>(t.rtgi_screen_hyst), static_cast<double>(t.rtgi_screen_wt),
+                            static_cast<double>(t.rtgi_hyst1), t.rtgi_iters * 2, t.rtgi_batch,
+                            static_cast<double>(t.cascade_bias[0]), static_cast<double>(t.cascade_bias[1]),
+                            static_cast<double>(t.cascade_bias[2]), static_cast<double>(t.cascade_bias[3]));
+                ImGui::TextDisabled("Activity: mgrSubmits=%u bvhSet=%u bvhPool=%u sysApplies=%u resets=%u q3NaN=%u pending=%u/%u",
+                                    g_stats.mgr_submits.load(), g_stats.bvh_overrides.load(),
+                                    g_stats.bvh_pool_overrides.load(), g_stats.sys_applies.load(),
+                                    g_stats.sr_resets_reapplied.load(), g_stats.q3_nan_fixes.load(),
+                                    t.mgr_pending, t.mgr_restart);
+            }
+            ImGui::TreePop();
         }
 
         if (save_ini) cfgCopy = g_cfg;
@@ -1642,7 +2325,14 @@ static void draw_rt_ultra_overlay(reshade::api::effect_runtime*) {
     if (ram_dirty) {
         g_cfg_generation.fetch_add(1, std::memory_order_release);
     }
-    if (engine_apply_requested) {
+    if (q2_table_changed) {
+        g_q2_bounce_needed.store(true, std::memory_order_release);
+    }
+    if (vanilla_apply_requested) {
+        g_req_submit_settings.store(false, std::memory_order_release);
+        g_req_submit_vanilla.store(true, std::memory_order_release);
+    } else if (engine_apply_requested) {
+        g_req_submit_vanilla.store(false, std::memory_order_release);
         g_req_submit_settings.store(true, std::memory_order_release);
     }
     if (save_ini) {
@@ -1669,8 +2359,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID lpReserved) {
             break;
 
         case DLL_PROCESS_DETACH:
-            // Never wait on worker threads or call MH_DisableHook under OS Loader Lock!
-            // Normal teardown runs cleanly in on_destroy_device().
             g_stop_thread.store(true, std::memory_order_release);
             g_shutting_down.store(true, std::memory_order_release);
             if (lpReserved == nullptr) {

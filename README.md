@@ -1,44 +1,42 @@
-# larp-rt-ultra
+# larp-rt-ultra (v2.0)
 
-Standalone **ReShade 6.8+ add-on** (`larp-rt-ultra.addon64`) that unlocks clean **PC Ultra+ Ray Tracing** and **DLSS Ray Reconstruction (DLSS-RR) pass-through clarity** for `larp` without modifying any title files, saves, or `larp.exe`.
+Standalone **ReShade 6.8+ add-on** (`larp-rt-ultra.addon64`) that unlocks **True Full-Res Q3 Ray-Traced Reflections**, **hidden BVH Tier 4 (`PC Ultra+`)**, **configurable Q3 RTGI ScreenProbes (`32px / 16px / 8px`)**, **live NGX DLSS-RR/SR/FG monitoring**, and **crisp base-game SR denoiser tuning** for `larp` without modifying any title files, saves, or `larp.exe`.
 
-- **Zero D3D12 / DXGI hooks** (`KERNEL32.dll`-only PE imports) — fully compatible with `larp-hdr.addon64` and `larp-weather-fix.addon64`.
-- **5 non-AVX MinHook detours** with strict PE timestamp (`0x6AF783D4`) and prologue byte verification before touching code.
-- **Live ReShade ImGui overlay** (`RT Ultra+` tab) with one-click presets, real-time in-memory telemetry, and instant zero-hitch denoiser sliders.
+- **Zero D3D12 / DXGI hooks** — fully compatible with `larp-hdr.addon64` and `larp-weather-fix.addon64`.
+- **6 non-AVX MinHook detours** (+ optional `_nvngx.dll` read-only monitor) with strict PE timestamp (`0x6AF783D4`) and prologue byte verification before touching code.
+- **Live ReShade ImGui dashboard** (`RT Ultra+` tab) with plain-English live status, one-click profiles, instant `32px / 16px / 8px` Q3 ScreenProbes switching, and real-time engine memory telemetry.
 
 ![Clean PC Ultra+ RT & DLSS-RR Breakdown](docs/rt_rr_breakdown.png)
 
 ---
 
-## Key Features
+## What's New in v2.0
 
-### 1. Clean DLSS Ray Reconstruction Pass-Through (Zero Black Reflections)
-Naively pipeline-skipping reflection resolve shaders leaves reflection UAVs empty (black cars, glass, and water). Instead, **DLSS-RR Pass-Through**:
-- Keeps the stochastic reflection (SR) resolve pass running so every reflective surface stays populated.
-- Disables only the 2-pass spatial ATrous blur and history/variance bind (`0x06B4DF28 = 0`, `0x06B4E030 = 0`).
-- Cuts live per-frame SR temporal accumulation directly in `.data`:
-  - Temporal sample cap: `2 -> 1` (`0x06B4DF18` / `0x06B4DF1C`)
-  - Temporal ramp frames: `8.0 -> 1.0` (`0x06B4DF48`)
-  - Min temporal blend alpha: `0.05 -> 0.40` (`0x06B4DF40`)
-- Reduces **RTGI ScreenProbes** lag (`0x06B4DC98`: `0.995 -> 0.80`, `0x06B4DC94`: `8.0 -> 2.5`) and triples World Radiance Cache update rate (`6 passes/frame`, batch `24`).
-- Pairs cleanly with **NVIDIA DLSS-RR Transformer Model E** (`LARP_DLSS_RR_PRESET=E`).
+### 1. True Full-Res Q3 Reflections — Fixed & Fast (`True Max Fast`)
+In v1.0, enabling hidden GI/SR Tier `3` (`Ultra`) produced an 8×8 neon blue/purple dot grid on cars and reflective metal, QNaN spikes, a `SR_Destroy` double-free hazard, and a massive FPS drop from Q3's 8px RTGI ScreenProbes (`16×` more probe tiles) + 16-pass ATrous spatial blur.
 
-### 2. Clean PC Ultra+ Ray Tracing (`Q2+` Hybrid + Hidden BVH Tier 4)
-Forcing raw hidden GI/SR Tier `3` (`Ultra`) triggers four separate issues in this build:
-1. Degenerate `[1.0, 1.0, 1.0, 1.0]` vectors at `+0x80..+0xA0` producing an unguarded `1 / (e1 - e0)` **QNaN** in the SR constant buffer.
-2. Simultaneous UAV aliasing (`E640 = E680`, `E660 = E6A0`) in `CS_Tiling_Generate_*` plus a **heap double-free** in `SR_Destroy` on reset/exit.
-3. Unpatched Wave64-assumption SR prepass/binning shaders under `larp`.
-4. D3D12's 65,535 `DispatchIndirect` X-group limit overflow at 1440p/4K — producing an 8×8 black/purple grid on cars and window glass.
+v2.0 fixes every one of those root causes directly in memory:
+- **Full-Res Direct SR Mode (`0x06B4DF58 = 0` at Q3):** Forces `byte_146B4DF58 = 0` whenever active GI tier (`0x06B4DEF4`) is `3` (and `1` for `Q0–Q2`), enforced every frame against timecycle overwrites (`sub_1415EB440`). This bypasses the half-res 2× SR upscaler (`sub_143597640`, which was corrupting full-res `E210` into an 8×8 dot grid) and routes SR through the engine's native full-res direct path (`sub_143591060` + inline `E710`/`E720` + direct `E210[0]` read in `sub_1404D6570`).
+- **Full-Res Q3 Reflections WITHOUT the 8px ScreenProbes FPS Cliff:** Decouples Q3's full-res Stochastic Reflections (`+0x20/+0x24/+0x28 = [0, 0, 0]`) from Q3's heavy 8px ScreenProbes (`+0x00/+0x04/+0x0C = [8, 1, 4.0]`) and resets the sticky `dword_146B4DC88` minimum clamp before re-init. You get a one-click **`Q3 RTGI ScreenProbes`** selector right in the overlay:
+  - **`32px Fast`** *(default)* — Full-Res Q3 reflections + Q2-speed RTGI ScreenProbes.
+  - **`16px Ultra`** — Full-Res Q3 reflections + `4×` denser RTGI ScreenProbes (`4×` faster than 8px).
+  - **`8px Native Q3`** — Full native Q3 `8px` ScreenProbes (`16×` probe tiles; heavy GPU load).
+- **Complete Q3 QNaN Guard (`+0x60..+0xA0`):** Permanently guards all five degenerate `[1.0, 1.0, 1.0, 1.0]` Q3 vectors (`0x06B4DAC0..0x06B4DB00`) and their live copies (`0x06B4DF70`, `0x06B4DF80`, `0x06B4DF90`, `0x0876E160..0x0876E180`) using Q2's proven `[1.0, 2.0]` / `[0.0, 0.25]` ranges.
+- **`SR_Destroy` Double-Free Guard (`0x0358D170`):** Pre-hook clears aliased `E640[i] == E680[i]` and `E660[i] == E6A0[i]` pointers before freeing so Q3 resets and shutdowns never double-free.
+- **Clamps Q3's Stock 16-Pass ATrous Blur:** Overrides Q3's table (`+0x2C/+0x30/+0x38 = [16, 16, 16]`) and live globals (`0x06B4DF18`, `0x06B4DF1C`, `0x06B4E030`) down to `2` crisp passes.
 
-**How `larp-rt-ultra` avoids all four bugs while maximizing quality:**
-- **Q2+ High+ Hybrid Table:** Stays on bug-free Tier `2` SR (`[1, 1, 1]`) and patches Tier 3's clean upgrades into `Q2` (`0x06B4D960`):
-  - **SSR max march steps:** `24 -> 32` (`+0x40`)
-  - **Radiance Cache world probe atlas:** `16 -> 32` (`+0xF0`)
-  - **Full RT reflection roughness range:** `[0.5, 0.75] -> [1.0, 2.0]` (`+0x70`)
-  - Optional opt-in **8px RTGI ScreenProbes** toggle (`+0x00=8, +0x04=1, +0x0C=4.0`).
-- **Permanent Q3 QNaN Guard:** Always keeps `0x06B4DAE0..DB00` finite (`[0.75, 1.0]`) even across resets or Vanilla mode.
-- **Hidden BVH Quality Tier 4 (`PC Ultra+`):** Unlocks `1.0×` HD RT meshes and `16/16` slices, hooked on the update/reset thread at `sub_145ED8050`, `sub_140BFB0B0`, and `sub_145C13630` so it persists across SettingsManager applies.
-- **Max Shadows, Trace Distance & LOD Clarity:** `4096×16384` sun shadow cascades, `1024` local shadow pool, RT Sun & RT Local Shadows Ultra (`3`), up to `3×` SR trace distance (`225m / 450m`), object LOD scale, texture LOD scale (squared internally), negative mip bias, VRS off, and optional tightened far cascade depth bias.
+### 2. Crisp 2-Pass SR Denoiser (Zero Speckle, Zero Smear with DLSS-RR)
+Because the title composites SR reflections, RTGI, and RT shadows into a single HDR buffer *before* DLSS-RR (without separate specular/diffuse hit-distance channels), completely bypassing the base-game SR denoiser (`0x06B4DF28 = 0`, `ATrous = 0`) feeds raw 1-spp stochastic noise straight into DLSS-RR + Frame Generation, causing grain and motion smearing.
+
+v2.0 defaults to a **crisp 2-pass SR denoiser** (`SrDenoiserEnable = 1`, `ATrous = 2`, `Cap = 2`, `Ramp = 3.0`, `MinAlpha = 0.15`, `MinAlphaScale = 2.0x`) + fast RTGI (`Iters = 1`, `Batch = 12`, `ScreenHyst = 0.94`, `ScreenWeight = 5.0`) — eliminating both console temporal blur and raw 1-spp speckle/smear while keeping high FPS. *(Raw 1-spp bypass remains available as an explicit opt-in checkbox for testing.)*
+
+### 3. Live NGX DLSS-RR / DLSS-SR / DLSS-FG Monitor
+Hooks `_nvngx.dll` (`CreateFeature` / `EvaluateFeature` / `ReleaseFeature`) to show real-time proof of whether **DLSS Ray Reconstruction (Feature 13)** is actively evaluating, if it fell back to **DLSS Super Resolution (Feature 1)**, and whether **DLSS Frame Generation (Feature 12)** is active — plus automatic SR denoiser fallback protection if you enable experimental raw bypass and RR drops out.
+
+### 4. Hidden BVH Tier 4 (`PC Ultra+`), Clean Q2+ Hybrid & Safety Guards
+- **Hidden BVH Quality Tier 4 (`PC Ultra+`):** Unlocks `1.0×` HD RT meshes and `16/16` slices, hooked on the update/reset thread (`0x05ED8050`, `0x00BFB0B0`, `0x05C13630`).
+- **Clean `Q2+ Hybrid`:** Fixes the 16×16 bright-square artifact from v1.0 by preserving `Q2 +0x70` (`[0.5, 0.75]`) while keeping `SSR = 32` (`+0x40`) and `Radiance Cache Atlas = 32` (`+0xF0`).
+- **Max Shadows & Crisp LODs:** `4096×16384` sun shadow cascades, `1024` local shadow pool, Ultra RT Sun/Local/Soft shadows, tightened far cascade depth bias, `VRS = 0`, and balanced `LOD 1.75×` / `Tex 1.25×` / `-0.35` mip bias.
 - **Boot-Pool CTD Guard:** `rt_local_shadows` allocates its 33-slot pool (`qword_1484CEA58`) once at boot (`1` slot if booted at `0`). Live `0 -> >0` flips are hard-blocked to prevent `sub_144EAB820` OOB crashes.
 
 ---
@@ -46,45 +44,42 @@ Forcing raw hidden GI/SR Tier `3` (`Ultra`) triggers four separate issues in thi
 ## Why Use This as a ReShade Add-on (vs. Why You Might Not)
 
 ### Why you might want the ReShade add-on
-- **Drop-in on any existing `larp` build:** Works immediately on stock `larp-dilih` (`1.2.2`, `1.2.3`, etc.) without compiling custom Rust builds or maintaining a fork — just drop `larp-rt-ultra.addon64` into `bin\`.
-- **Live tuning & real-time telemetry:** Gives you an in-game ImGui dashboard (`Home` → `RT Ultra+`) with live engine memory readouts (active GI/SR tier, BVH quality, SR denoiser state, ScreenProbes hysteresis, QNaN guard counter) and instant, zero-hitch sliders + one-click A/B switching (`Vanilla` vs. `DLSS Crisp` vs. `PC Ultra+ Max` vs. `DLSS-RR Pass-Through`).
-- **Zero rendering-API hooks in the add-on itself:** `larp-rt-ultra.addon64` imports only `KERNEL32.dll` (zero D3D12/DXGI hooks) and coexists cleanly alongside `larp-hdr.addon64`, `larp-weather-fix.addon64`, and RenoDX.
+- **Drop-in on any existing `larp` build:** Works immediately on `larp-dilih` (`1.2.3`, `1.2.4.2`, etc.) without maintaining a custom Rust fork — just drop `larp-rt-ultra.addon64` into `bin\`.
+- **Live tuning & real-time dashboard:** Gives you an in-game ImGui dashboard (`Home` → `RT Ultra+`) showing live DLSS-RR verification, active GI/SR tier, `DF58` full-res direct status, active RTGI probe spacing, BVH quality, and instant zero-restart A/B switching.
+- **Zero rendering-API hooks in the add-on itself:** Coexists cleanly alongside `larp-hdr.addon64`, `larp-weather-fix.addon64`, and RenoDX.
 
 ### Why you might prefer NOT to use ReShade
-- **Extra ReShade runtime dependency:** Requires installing ReShade 6.8+ (add-on build), which hooks DXGI/D3D12 itself and can occasionally conflict with third-party overlays, capture tools, or Frame Generation / Streamline pacing on some setups.
-- **Cannot patch `larp-gpu` internals:** Because the add-on operates strictly on the game process's in-memory globals and hooks, it cannot directly fix `larp-gpu` behaviors (such as automatically defaulting DLSS-RR to Transformer Preset E, preventing smaller secondary passes from clobbering `gbuffer::SEEN`, or raising the default Sparse RT positions pool to 2 GB). You still set `RR model: E` and `LARP_RT_POSITIONS_MB=2048` in the launcher until a native upstream `larp` integration is merged.
-- **Build-specific offsets:** Targets PE TimeDateStamp `0x6AF783D4` (`b99f876b`) and intentionally aborts cleanly if loaded against a different executable build.
+- **Extra ReShade runtime dependency:** Requires ReShade 6.8+ (add-on build), which hooks DXGI/D3D12 itself and can occasionally conflict with third-party overlays or capture tools.
+- **Cannot patch `larp-gpu` / `larp-shader` internals:** For full-res Q3 at high render resolutions, `larp-gpu` needs the 65,535 indirect-dispatch splitter entries for Q3 SR/RTGI passes (`OVER` in `indirect.rs`), 2 GB Sparse RT positions pool headroom (`LARP_RT_POSITIONS_MB=2048`), and Wave32 shadow fixes in `larp-shader` / `shader-replace`. *(Note: native 4K `DLAA` + Q3 + 4K sun shadows can also exceed the title's fixed 2,048 MB console transient render-target alias heap in `sub_142473E20` — use DLSS Quality or Balanced at 4K.)*
+- **Build-specific offsets:** Targets PE TimeDateStamp `0x6AF783D4` (`b99f876b`) and aborts cleanly if loaded against a different executable build.
 
 ---
 
 ## Installation
 
 1. Install **ReShade 6.8+** (with full add-on support) into your `larp\bin\` folder (alongside `larp.exe`).
-2. Download `larp-rt-ultra.addon64` from **Releases** and place it in `larp\bin\`.
-3. Recommended launcher setup (`larp-dilih 1.2.3+`):
-   - **Ray tracing:** `Ultra` *(so the 33-slot RT local shadow pool allocates cleanly at boot)*.
-   - **Upscaler:** `NVIDIA DLSS` → **Ray Reconstruction:** `On` → **RR model:** `E` *(for DLSS-RR users)*.
-   - **Advanced → Further switches (recommended on 24–32 GB GPUs):**
+2. Download `larp-rt-ultra.addon64` from **Releases** (or build from source with `build.cmd`) and place it in `larp\bin\`.
+3. Recommended launcher / `settings.ini` setup (`larp-dilih 1.2.4.2+`):
+   - **RT Local Shadows:** `ultra` *(boot at `> low` so the 33-slot RT local shadow pool allocates at startup)*.
+   - **Upscaler:** `dlss-rr` (`Quality` or `Balanced` at 4K; avoid native 4K `dlaa` with Q3 due to the title's 2 GB transient render-target heap limit).
+   - **Recommended env var on 24–32 GB GPUs (if not built into your `larp.exe`):**
      ```ini
      LARP_RT_POSITIONS_MB=2048
      ```
-4. Launch the game and open the ReShade overlay (`Home`) → **RT Ultra+** tab:
-   - Verify `Status: Active (5/5 hooks armed...)` in green.
-   - Pick **DLSS-RR Pass-Through** (for DLSS Ray Reconstruction) or **PC Ultra (DLSS Crisp)** / **PC Ultra+ Max (5090)** (for native DLSS/DLAA).
-   - Once standing in-game, expand **PC Ultra+ Engine Settings** and click **Apply Engine Settings Now** to lock in `High (2)` (`Q2+ Hybrid`), `BVH Quality: PC Ultra+ (4)`, and `4K` sun shadows.
+4. Launch the game and open ReShade (`Home`) → **RT Ultra+** tab:
+   - The add-on auto-applies **`True Max Fast (Q3 SR + 32px)`** once in-game (`ConfigVersion=8` auto-migrates older INI files).
+   - Verify `[Q3]` shows **`FULL-RES SR + 32px RTGI (SR Mode: FULL-RES DIRECT (DF58=0))`** and `[OK] Base-Game Reflection Denoiser: CRISP (ATrous=2...)`.
 
 ---
 
-## Presets Overview
+## One-Click Profiles Overview
 
-| Preset | Best For | SR Denoiser | RTGI & Shadows |
-| :--- | :--- | :--- | :--- |
-| **Vanilla (Stock)** | A/B comparison | Stock (`ON`, ATrous `4`) | Restores stock RAM globals (Q3 QNaN guard stays armed) |
-| **PC Ultra (DLSS Crisp)** | Native DLSS / DLAA | Tighter (`ATrous=2`, `Ramp=2.5`, `2×` dist) | Q2+ Hybrid, BVH `4`, `4K` Sun, `LOD 2.0×`, `Tex 1.4×` |
-| **PC Ultra+ Max (5090)** | High-end GPUs (24–32 GB) | Crisp (`ATrous=1`, `Cap=1`, `Ramp=2.0`, `3×` dist) | Q2+ Hybrid, BVH `4`, `4K` Sun, `LOD 2.5×`, `Tex 1.6×`, `-0.65` mip |
-| **DLSS-RR Pass-Through** | NVIDIA DLSS-RR (`Model E`) | Bypass (`DF28=0`, `ATrous=0`, `Cap=1`, `Ramp=1.0`, `MinA=0.40`) | Q2+ Hybrid, BVH `4`, ScreenProbes `0.80`/`2.5`, `3×` cache rate |
-
-> **Tip:** On RTX 5090 with DLSS-RR, you can also select **PC Ultra+ Max (5090)** and uncheck **SR Built-in Denoiser** (plus optionally set `Ramp=1.0`, `MinA=0.40`, `ScreenHyst=0.80`) for maximum LOD/trace distances paired with clean DLSS-RR pass-through.
+| Profile | GI/SR Mode | RTGI ScreenProbes | SR Denoiser | BVH & Shadows |
+| :--- | :--- | :--- | :--- | :--- |
+| **True Max Fast (Q3 SR + 32px)** *(Default)* | **Full-Res Q3 SR** (`DF58=0`) | `32px` (fast) | Crisp (`ON`, `ATrous=2`, `Cap=2`, `Ramp=3.0`, `MinA=0.15`) | BVH `4`, Ultra RT Sun/Local/Soft, `4K` Sun, `LOD 1.75×` |
+| **True Max Ultra (Q3 SR + 16px)** | **Full-Res Q3 SR** (`DF58=0`) | `16px` (`4×` denser than Q2) | Crisp (`ON`, `ATrous=2`, `Cap=2`, `Ramp=3.0`, `MinA=0.15`) | BVH `4`, Ultra RT Sun/Local/Soft, `4K` Sun, `LOD 1.75×` |
+| **Q2+ Hybrid (Clean)** | Half-Res Q2 (`SSR=32`, `Atlas=32`) | `32px` | Crisp (`ON`, `ATrous=2`, `Cap=2`, `Ramp=3.0`, `MinA=0.15`) | BVH `4`, Ultra RT Sun/Local/Soft, `4K` Sun, `LOD 1.50×` |
+| **Vanilla (Stock)** | Stock | Stock (`32px`) | Stock (`ON`, `ATrous=4`) | Restores stock RAM & engine settings (Q3 QNaN guard stays armed) |
 
 ---
 
@@ -96,15 +91,17 @@ Requires **Visual Studio 2022** (Desktop development with C++, `x64` MSVC toolse
 build.cmd
 ```
 
-Produces `larp-rt-ultra.addon64` compiled with `/O2 /EHa /std:c++20 /W4 /WX /MT` (0 warnings, `KERNEL32.dll`-only imports).
+Produces `larp-rt-ultra.addon64` compiled with `/O2 /EHa /std:c++20 /W4 /WX /MT` (0 warnings).
 
 ---
 
-## For `larp` Fork Authors (Native Rust Implementation Guide)
+## Native Rust Implementation (`rust/`) & Fork Author Guide
 
-Want to understand every engine offset or implement these RT & DLSS-RR improvements natively inside your own `larp` fork (with zero ReShade dependency)? See the complete clean-room technical reference:
+Want to run these v2.0 RT, Q3, shadow, and DLSS-RR improvements natively inside `larp` (`larp-dilih 1.2.4.2+`) with zero ReShade dependency? The complete, updated v2.0 Rust implementation is included directly in this repository:
 
-- **[docs/IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md)** — full RVA map, `Q2+` hybrid vs. `Q3` failure-mode proofs, live SR/ScreenProbes/Radiance Cache/RT-shadow denoiser globals, hidden `bvh_quality = 4` + 2 GB Sparse pool sizing, `rt_local_shadows` boot-pool CTD guard, and `larp-gpu` DLSS-RR fixes (`dlss.rs`, `gbuffer.rs`, `rrdecode.rs`).
+- **[rust/rt_clarity.rs](rust/rt_clarity.rs)** — Full v2.0 Rust `larp-hle` module (Full-Res Q3 direct `DF58=0`, `32px / 16px / 8px` ScreenProbes split + sticky `DC88` clamp reset, `Q3 +0x60..+0xA0` QNaN guard, `SR_Destroy` double-free guard, crisp 2-pass SR denoiser, clean Q2+ Hybrid).
+- **[rust/larp-1.2.4.2-rt-max-v2.0.patch](rust/larp-1.2.4.2-rt-max-v2.0.patch)** — Ready-to-apply unified patch against `larp-dilih 1.2.4.2` (`dlss.rs`, `gbuffer.rs`, `rrdecode.rs`, `rt.rs`, `indirect.rs`, `by_hash.rs`, `settings.rs`).
+- **[docs/IMPLEMENTATION_GUIDE.md](docs/IMPLEMENTATION_GUIDE.md)** — Full clean-room RVA map, verified non-AVX hook prologues, Wave32 shadow DXIL root cause, and architectural breakdown.
 
 ---
 

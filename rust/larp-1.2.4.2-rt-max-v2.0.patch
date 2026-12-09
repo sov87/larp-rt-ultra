@@ -1,0 +1,700 @@
+﻿diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 6f11a76e..d9eb3311 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -418,6 +418,8 @@ const MOUSE_SENS: &[Choice] =
+ /// The title's quality levels (its enum table 0x146D70D18 also has
+ /// Custom 4 and Special 5, which are not offered).
+ const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
++/// Hidden PC Ultra+ BVH tier 4 (`sub_145C137B0` case 4: 1.0x HD meshes, 16/16 slices).
++const QUALITY_BVH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
+ /// Medium and up only (owner, 2026-12-06): the title's own value is Low. The 16 x 16 tile
+ /// blocks on lit floors, walls and people are not this setting's doing (seen at Medium too);
+ /// ISSUES.md tracks them.
+@@ -1127,7 +1129,7 @@ pub const SETTINGS: &[Setting] = &[
+     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
+     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
+-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (default: Low).", 0x4f8, Kind::I32, QUALITY, When::Now),
++    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (default: Low; ultra+ unlocks hidden PC tier 4).", 0x4f8, Kind::I32, QUALITY_BVH, When::Now),
+     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
+     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
+     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index b3f37daf..47471cf4 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -296,6 +296,9 @@ pub(crate) fn on() -> bool {
+ /// first thing it makes again: what is asked is taken from here on.
+ pub fn resetting() {
+     crate::slotfree::frame_reset();
++    RR_BROKEN.store(false, Relaxed);
++    *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    crate::gbuffer::clear();
+     let asked = asked_for();
+     let was = TAKEN.swap(asked, Relaxed);
+     if was != asked {
+@@ -760,6 +763,7 @@ fn rr_preset(name: &str) -> Option<u32> {
+ 
+ fn preset_name(preset: u32) -> String {
+     match preset {
++        0 => "default".to_owned(),
+         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
+         n => n.to_string(),
+     }
+@@ -902,10 +906,11 @@ pub fn prepare() -> Result<String, String> {
+     }
+     let rr_preset = match std::env::var("LARP_DLSS_RR_PRESET") {
+         Ok(name) => rr_preset(&name).unwrap_or_else(|| {
+-            tracing::warn!("LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; the default taken");
+-            0
++            tracing::warn!("LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; preset E taken");
++            5
+         }),
+-        Err(_) => 0,
++        // Default to Preset E (NVIDIA Transformer RR) instead of 0.
++        Err(_) => 5,
+     };
+     let _ = NGX.set(Ngx {
+         allocate,
+@@ -1046,7 +1051,7 @@ fn spare_fits(f: &Feature, ctx_flags: u32, render: [u32; 2], output: [u32; 2], a
+     f.output == output
+         && render[0] <= f.render[0]
+         && render[1] <= f.render[1]
+-        && (f.auto_exposure || !auto_exposure)
++        && f.auto_exposure == auto_exposure
+         && f.rr == rr
+         && f.ctx_flags == ctx_flags
+ }
+@@ -1239,6 +1244,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+     // reconstruction.
+     crate::gbuffer::watch(ctx.rr);
+     if ctx.rr {
++        RR_BROKEN.store(false, Relaxed);
+         crate::rrdecode::prepare();
+     }
+     tracing::info!(
+@@ -1268,6 +1274,8 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
+     }
+     // SAFETY: made by `create_context`; the title destroys it once.
+     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
++    crate::gbuffer::watch(false);
++    crate::gbuffer::clear();
+     // SAFETY: the title's slot.
+     unsafe { context.write(std::ptr::null_mut()) };
+     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
+@@ -1710,7 +1718,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 f.output == upscale
+                     && render[0] <= f.render[0]
+                     && render[1] <= f.render[1]
+-                    && (f.auto_exposure || !auto_exposure)
++                    && f.auto_exposure == auto_exposure
+                     && f.rr == rr
+             });
+             let asked = (wanted_render, upscale, auto_exposure, rr);
+@@ -1768,13 +1776,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         };
+         // The guides, decoded on this list right before the evaluation.
+         let guides = match &rr_inputs {
+-            Some((guides, _)) => match rr_guides(list, guides, render) {
++            Some((guides, _, rays)) => match rr_guides(list, guides, render, *rays) {
+                 Ok(outputs) => Some(outputs),
+                 Err(why) => {
+-                    // An RR feature without guides is not evaluated: this
+-                    // frame keeps the last picture, the next ones go to
+-                    // Super Resolution.
+-                    rr_broke(why);
++                    // Transient guide error (e.g. G-buffer resource reset mid-frame):
++                    // skip this frame softly without killing Ray Reconstruction for the whole session.
++                    rr_fell_back(Some(why));
+                     state.after_foreign(list);
+                     return;
+                 }
+@@ -1784,7 +1791,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+         let result = {
+             let _held = lock();
+-            if let (Some(outputs), Some((_, camera))) = (&guides, &rr_inputs) {
++            if let (Some(outputs), Some((_, camera, _))) = (&guides, &rr_inputs) {
+                 map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.albedo.as_raw());
+                 map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular.as_raw());
+                 // Normals with roughness in their alpha (made packed).
+@@ -1903,7 +1910,7 @@ fn rr_inputs(
+     planes: [f32; 2],
+     fov: f32,
+     depth_inverted: bool,
+-) -> Result<(crate::gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
++) -> Result<(crate::gbuffer::Guides, [[[f32; 4]; 4]; 2], crate::rrdecode::CameraRays), &'static str> {
+     if RR_BROKEN.load(Relaxed) {
+         return Err("a ray reconstruction call failed earlier in the run");
+     }
+@@ -1911,9 +1918,9 @@ fn rr_inputs(
+         return Err("the guide decode pass is not made (yet)");
+     }
+     let guides = crate::gbuffer::guides(render)?;
+-    let camera = crate::dlssfg::camera_matrices(planes, fov, depth_inverted)
++    let (camera, rays) = crate::dlssfg::camera_for_rr(planes, fov, depth_inverted)
+         .ok_or("no title camera that fits the dispatch (the camera hook)")?;
+-    Ok((guides, camera))
++    Ok((guides, camera, rays))
+ }
+ 
+ /// The guides decoded on `list` from the G-buffer's targets.
+@@ -1921,12 +1928,13 @@ fn rr_guides(
+     list: &crate::host::HostList,
+     guides: &crate::gbuffer::Guides,
+     render: [u32; 2],
++    rays: crate::rrdecode::CameraRays,
+ ) -> Result<Arc<crate::rrdecode::Outputs>, &'static str> {
+     let [albedo, normals, specular] = guides.targets.map(|t| input_resource(list, t));
+     let (Some(albedo), Some(normals), Some(specular)) = (albedo, normals, specular) else {
+         return Err("a G-buffer target has no host copy");
+     };
+-    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render)
++    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render, rays)
+ }
+ 
+ // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 7a5b8554..1c4e8e7a 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -895,10 +895,35 @@ pub(crate) fn submitted(lists: &[This]) {
+ /// and view to clip (unjittered), row-major, row vectors (NVIDIA's DLSS-RR
+ /// guide: "row major order and use left multiplication"). `None` without a
+ /// camera hook or a camera that fits the dispatch's planes and field of view.
+-pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
++/// Camera matrices plus world-space perspective ray basis for `EnvBRDFApprox`
++/// specular albedo pre-integration in DLSS Ray Reconstruction (`crate::rrdecode`).
++pub(crate) fn camera_for_rr(
++    planes: [f32; 2],
++    fov: f32,
++    depth_inverted: bool,
++) -> Option<([[[f32; 4]; 4]; 2], crate::rrdecode::CameraRays)> {
+     let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+     let view = View::of(&camera, planes, fov, depth_inverted)?;
+-    Some([single(&view.from_world), single(&view.to_clip)])
++    let half_h = (f64::from(view.fov) * 0.5).tan();
++    let half_w = half_h * f64::from(view.aspect);
++    let rays = crate::rrdecode::CameraRays {
++        right_hw: [
++            (view.to_world[0][0] * half_w) as f32,
++            (view.to_world[0][1] * half_w) as f32,
++            (view.to_world[0][2] * half_w) as f32,
++        ],
++        up_hh: [
++            (view.to_world[1][0] * half_h) as f32,
++            (view.to_world[1][1] * half_h) as f32,
++            (view.to_world[1][2] * half_h) as f32,
++        ],
++        back: [
++            view.to_world[2][0] as f32,
++            view.to_world[2][1] as f32,
++            view.to_world[2][2] as f32,
++        ],
++    };
++    Some(([single(&view.from_world), single(&view.to_clip)], rays))
+ }
+ 
+ const SLFG_CAMERA: usize = 0;
+diff --git a/crates/larp-gpu/src/gbuffer.rs b/crates/larp-gpu/src/gbuffer.rs
+index 5d435169..3c4b7850 100644
+--- a/crates/larp-gpu/src/gbuffer.rs
++++ b/crates/larp-gpu/src/gbuffer.rs
+@@ -94,6 +94,10 @@ struct Seen {
+ 
+ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+ 
++pub(crate) fn clear() {
++    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
++}
++
+ /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
+ /// takes them, `slots` the title's resources in the colour slots (0 where
+ /// none). Kept if they are the G-buffer.
+@@ -113,7 +117,15 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
+         frame: crate::frame::current(),
+     };
+     let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+-    if slot.is_none() {
++    if let Some(prev) = slot.as_ref() {
++        let prev_area = u64::from(prev.size[0]) * u64::from(prev.size[1]);
++        let new_area = u64::from(seen.size[0]) * u64::from(seen.size[1]);
++        // Keep the full-scene G-buffer when a smaller secondary pass (mirror/probe)
++        // binds the same 6-target format set later in the same frame.
++        if seen.frame == prev.frame && new_area < prev_area {
++            return;
++        }
++    } else {
+         tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
+     }
+     *slot = Some(seen);
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+index 093ce85b..6fd94e73 100644
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -502,17 +502,25 @@ pub(crate) enum Bound {
+ /// [`PART`] groups in x at a render size the layer gives.
+ /// By hash, in order.
+ const OVER: &[&str] = &[
++    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning (Q3 full-res SR)
+     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
++    "63381c3250b287fa", // SpatialFilter_Std (4x larger at Q3 full-res SR)
++    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar (Q3 full-res SR)
++    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR (Q3 full-res SR)
+     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
+     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
++    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha (Q3 full-res SR)
++    "dd411d22d78b3625", // CS_GenerateRayBins (Q3 full-res SR)
+     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
++    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (8px/Q3)
++    "ff6fdf23ce0b9048", // SpatialFilter (4x larger at Q3 full-res SR)
+ ];
+ 
+ /// The programs whose record's bound is read ([`Bound`]), by hash, in
+@@ -544,7 +552,6 @@ const BOUNDED: &[(&str, Bound)] = &[
+     ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
+     ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
+     ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
+-    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
+     ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
+     ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
+     ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
+@@ -600,16 +607,28 @@ const BOUNDED: &[(&str, Bound)] = &[
+     ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
+     ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
+     ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
+-    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
+ ];
+ 
++fn split_unread_indirect() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_SPLIT_UNREAD_INDIRECT").is_ok_and(|v| v.trim() == "1"))
++}
++
+ /// Whether an indirect dispatch of program `hash` is executed as the title
+-/// made it, and why: every program but those of [`OVER`].
++/// made it, and why: every program except those explicitly listed in [`OVER`]
++/// (unless `LARP_SPLIT_UNREAD_INDIRECT=1` is set to split uncatalogued
++/// programs too). Splitting injects a clamp compute pass + global GPU barrier
++/// (`Wait::ClampAfter`) + 4x `ExecuteIndirect`, so keeping it scoped to
++/// [`OVER`] avoids serializing hundreds of unrelated indirect dispatches per
++/// frame while still protecting all full-res Q3 SR/RTGI passes past 65,535.
+ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+     if OVER.binary_search(&hash).is_ok() {
+         return None;
+     }
+-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
++    match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
++        Ok(i) => Some(BOUNDED[i].1),
++        Err(_) => (!split_unread_indirect()).then_some(Bound::Unread),
++    }
+ }
+ 
+ /// Diagnostics: in `list`, before the execution of the record at `src` of a
+@@ -799,6 +818,16 @@ mod tests {
+         std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+     }
+ 
++    #[test]
++    fn over_and_bounded_tables_are_sorted_and_disjoint() {
++        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted for binary_search");
++        assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted for binary_search");
++        for h in OVER {
++            assert!(BOUNDED.binary_search_by(|(k, _)| k.cmp(h)).is_err(), "{h} is in both OVER and BOUNDED");
++            assert_eq!(bounded(h), None, "{h} should split");
++        }
++    }
++
+     #[test]
+     fn shader_splits_as_the_host_executes() {
+         // The shader has the count of parts and the size of one as its own
+diff --git a/crates/larp-gpu/src/rrdecode.rs b/crates/larp-gpu/src/rrdecode.rs
+index e540d8d8..4fcb11ee 100644
+--- a/crates/larp-gpu/src/rrdecode.rs
++++ b/crates/larp-gpu/src/rrdecode.rs
+@@ -27,19 +27,40 @@ const GROUP: u32 = 8;
+ const HEAPS: usize = 16;
+ /// Views in a heap: the three targets, then the three outputs.
+ const VIEWS: u32 = 6;
++/// Maximum ring slots for decoded guide outputs so in-flight frames never collide.
++const OUTPUT_RING: usize = 4;
++
++/// World-space perspective camera ray basis for computing per-pixel view vector `V`
++/// and `NdotV` in `EnvBRDFApprox` without needing a depth read.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct CameraRays {
++    pub right_hw: [f32; 3],
++    pub up_hh: [f32; 3],
++    pub back: [f32; 3],
++}
+ 
+ /// The state the outputs are in between passes and when handed over.
+ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+ );
+ 
+-const ROOT: &str = "RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))";
++const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))";
+ 
+ const SOURCE: &str = r#"
+ cbuffer Constants : register(b0)
+ {
+     uint width;
+     uint height;
++    uint use_env_brdf;
++    float right_hw_x;
++    float right_hw_y;
++    float right_hw_z;
++    float up_hh_x;
++    float up_hh_y;
++    float up_hh_z;
++    float back_x;
++    float back_y;
++    float back_z;
+ };
+ Texture2D<float4> albedo_in : register(t0);
+ Texture2D<float4> normals_in : register(t1);
+@@ -63,6 +84,18 @@ float3 oct24(float4 t)
+     return normalize(n);
+ }
+ 
++// Pre-integrated view-dependent specular albedo (Lazarov / Karis EnvBRDFApprox),
++// as required by NVIDIA's DLSS-RR Programming Guide in place of raw F0.
++float3 env_brdf_approx(float3 f0, float roughness, float ndotv)
++{
++    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
++    const float4 c1 = float4( 1.0,  0.0425,  1.04, -0.04);
++    float4 r = roughness * c0 + c1;
++    float a004 = min(r.x * r.x, exp2(-9.28 * ndotv)) * r.x + r.y;
++    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
++    return saturate(f0 * ab.x + saturate(50.0 * f0.g) * ab.y);
++}
++
+ [RootSignature(LARP_RR_ROOT)]
+ [numthreads(8, 8, 1)]
+ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
+@@ -71,11 +104,28 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
+         return;
+     albedo_out[id.xy] = float4(albedo_in[id.xy].rgb, 1.0);
+     float4 t = normals_in[id.xy];
++    float3 n = oct24(t);
+     // Red holds smoothness.
+-    normal_roughness_out[id.xy] = float4(oct24(t), saturate(1.0 - t.x));
++    float roughness = saturate(1.0 - t.x);
++    normal_roughness_out[id.xy] = float4(n, roughness);
+     float3 s = saturate(specular_in[id.xy].rgb);
+     float3 a = 1.0 - s * s;
+-    specular_out[id.xy] = float4(1.0 - a * a, 1.0);
++    float3 f0 = 1.0 - a * a;
++    if (use_env_brdf != 0u)
++    {
++        float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
++        float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
++        float3 right_hw = float3(right_hw_x, right_hw_y, right_hw_z);
++        float3 up_hh = float3(up_hh_x, up_hh_y, up_hh_z);
++        float3 cam_back = float3(back_x, back_y, back_z);
++        float3 v = normalize(cam_back - right_hw * ndc.x - up_hh * ndc.y);
++        float ndotv = saturate(dot(n, v));
++        specular_out[id.xy] = float4(env_brdf_approx(f0, roughness, ndotv), 1.0);
++    }
++    else
++    {
++        specular_out[id.xy] = float4(f0, 1.0);
++    }
+ }
+ "#;
+ 
+@@ -178,13 +228,19 @@ unsafe impl Send for Outputs {}
+ // SAFETY: as above.
+ unsafe impl Sync for Outputs {}
+ 
+-static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
++static OUTPUTS: Mutex<Vec<Arc<Outputs>>> = Mutex::new(Vec::new());
++static NEXT_OUTPUT: AtomicUsize = AtomicUsize::new(0);
+ struct Heaps(Vec<ID3D12DescriptorHeap>);
+ // SAFETY: as above.
+ unsafe impl Send for Heaps {}
+ static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
+ static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
+ 
++fn use_env_brdf() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_DLSS_RR_ENVBRDF").map_or(true, |v| v.trim() != "0"))
++}
++
+ fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
+     let desc = D3D12_RESOURCE_DESC {
+         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+@@ -240,25 +296,29 @@ pub(crate) fn record(
+     inputs: [&ID3D12Resource; 3],
+     albedo_srgb: bool,
+     size: [u32; 2],
++    rays: CameraRays,
+ ) -> Result<Arc<Outputs>, &'static str> {
+     let pass = pass().ok_or("the guide decode pass is not made (yet)")?;
+     let host = crate::host::host().ok_or("no host device")?;
+     let device = &host.device;
+     let outputs = {
+-        let mut slot = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+-        match slot.as_ref().filter(|o| o.size == size) {
+-            Some(o) => o.clone(),
+-            None => {
+-                let made = Arc::new(Outputs {
+-                    size,
+-                    albedo: output(device, size)?,
+-                    normal_roughness: output(device, size)?,
+-                    specular: output(device, size)?,
+-                });
+-                // The old ones go once the lists that named them have run.
+-                *slot = Some(made.clone());
+-                made
+-            }
++        let mut ring = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
++        ring.retain(|o| o.size == size);
++        // Prefer an idle slot (strong_count == 1: no in-flight HostList holds it).
++        if let Some(idle) = ring.iter().find(|o| Arc::strong_count(o) == 1) {
++            idle.clone()
++        } else if ring.len() < OUTPUT_RING {
++            let made = Arc::new(Outputs {
++                size,
++                albedo: output(device, size)?,
++                normal_roughness: output(device, size)?,
++                specular: output(device, size)?,
++            });
++            ring.push(made.clone());
++            made
++        } else {
++            let i = NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed) % ring.len();
++            ring[i].clone()
+         }
+     };
+     let heap = {
+@@ -279,7 +339,20 @@ pub(crate) fn record(
+         }
+         heaps.0[NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS].clone()
+     };
+-    let words = size;
++    let words: [u32; 12] = [
++        size[0],
++        size[1],
++        u32::from(use_env_brdf()),
++        rays.right_hw[0].to_bits(),
++        rays.right_hw[1].to_bits(),
++        rays.right_hw[2].to_bits(),
++        rays.up_hh[0].to_bits(),
++        rays.up_hh[1].to_bits(),
++        rays.up_hh[2].to_bits(),
++        rays.back[0].to_bits(),
++        rays.back[1].to_bits(),
++        rays.back[2].to_bits(),
++    ];
+     let outs = [
+         &outputs.albedo,
+         &outputs.normal_roughness,
+@@ -333,7 +406,7 @@ pub(crate) fn record(
+         l.SetDescriptorHeaps(&[Some(heap.clone())]);
+         l.SetComputeRootSignature(&pass.root);
+         l.SetPipelineState(&pass.pso);
+-        l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
++        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 936f9399..47c7459b 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -117,21 +117,25 @@ pub(crate) fn log_switches(frames: f64) {
+     cache::log(frames);
+ }
+ 
+-/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+-/// says the pool's most used.
+-fn pool_bytes() -> u64 {
+-    let mb = std::env::var("LARP_RT_POSITIONS_MB")
++/// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword).
++/// When unset, defaults to [`POOL_MB_SPARSE`] (2048 MiB, mapped lazily in 1 MiB tiles so unused
++/// bytes take 0 physical VRAM) or [`POOL_MB`] (512 MiB) when falling back to a committed buffer.
++fn pool_bytes_env() -> Option<u64> {
++    std::env::var("LARP_RT_POSITIONS_MB")
+         .ok()
+         .and_then(|v| v.trim().parse::<u64>().ok())
+         .filter(|&mb| (1..4096).contains(&mb))
+-        .unwrap_or(POOL_MB);
+-    mb << 20
++        .map(|mb| mb << 20)
++}
++
++fn pool_bytes() -> u64 {
++    pool_bytes_env().unwrap_or(POOL_MB_SPARSE << 20)
+ }
+ 
+-/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
+-/// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
++/// [`pool_bytes`] fallback when `Sparse` is unavailable.
+ const POOL_MB: u64 = 512;
++/// [`pool_bytes`] default for `Sparse` reserved buffers (prevents silent TLAS truncation under BVH 4).
++const POOL_MB_SPARSE: u64 = 2048;
+ 
+ /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
+ /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
+@@ -291,20 +295,21 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+     const WHAT: &str = "ray tracing positions' pool";
+     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+-    let pool = match &sparse {
++    let (pool, actual_size) = match &sparse {
+         Some(s) => {
+             crate::host::note_buffer(WHAT, s.resource(), size);
+-            s.resource().clone()
++            (s.resource().clone(), size)
+         }
+         None => {
++            let fallback = pool_bytes_env().unwrap_or(POOL_MB << 20);
+             crate::sparse::whole(Class::Positions);
+-            buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?
++            (buffer(fallback, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, WHAT)?, fallback)
+         }
+     };
+     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
+     // SAFETY: a live buffer.
+     let gpu = unsafe { pool.GetGPUVirtualAddress() };
+-    *ranges() = Some(Pool::new(size, sparse));
++    *ranges() = Some(Pool::new(actual_size, sparse));
+     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+ }
+ 
+@@ -491,7 +496,15 @@ fn allocate_once(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+         Some(Arc::new(r))
+     });
+     if r.is_none() {
+-        POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
++        let prev = POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
++        if prev == 0 {
++            tracing::warn!(
++                len,
++                triangles,
++                array,
++                "host ray tracing: positions pool refused an allocation (raise LARP_RT_POSITIONS_MB if BVH 4 is active; said once)"
++            );
++        }
+     }
+     r
+ }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 3748edee..eb0b330b 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -854,6 +854,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+     }
+ }
+ 
++/// Boot-time effective value of `rt_local_shadows` (`sub_145B28160` allocates a 1-slot pool
++/// when booted at 0 vs 33 slots when booted > 0; flipping 0 -> >0 live causes OOB CTD).
++static BOOT_RT_LOCAL_SHADOWS: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
++
+ /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
+ /// values into `block`, which the title is about to make current; the
+ /// title's own values read from it first where ours are not in it.
+@@ -873,12 +877,24 @@ pub unsafe fn applying(block: *mut u8) {
+         let Some(was) = (unsafe { get(block, o.def.target) }) else {
+             continue;
+         };
+-        match floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was) {
++        let eff = floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was);
++        if first && o.def.key == "rt_local_shadows" {
++            *BOOT_RT_LOCAL_SHADOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(eff.unwrap_or(was));
++        }
++        match eff {
+             None => o.title = Some(was),
+             Some(v) => {
+                 if first {
+                     o.title = Some(was);
+                 }
++                // Guard against live 0 -> >0 flip if booted with 1-slot pool
++                if !first
++                    && o.def.key == "rt_local_shadows"
++                    && v > 0.0
++                    && *BOOT_RT_LOCAL_SHADOWS.lock().unwrap_or_else(|e| e.into_inner()) == Some(0.0)
++                {
++                    continue;
++                }
+                 // SAFETY: as above, and writable (the caller).
+                 unsafe { put(block, o.def.target, v) };
+                 if first {
+@@ -960,7 +976,10 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+ 
+ /// The title's quality level `v` by name, as its menu says it (a number past them).
+ fn quality(v: f64) -> String {
+-    ["low", "medium", "high", "ultra"].get(v as usize).filter(|_| v >= 0.0 && v.fract() == 0.0).map_or_else(|| v.to_string(), |n| (*n).to_owned())
++    ["low", "medium", "high", "ultra", "ultra+"]
++        .get(v as usize)
++        .filter(|_| v >= 0.0 && v.fract() == 0.0)
++        .map_or_else(|| v.to_string(), |n| (*n).to_owned())
+ }
+ 
+ #[cfg(test)]
+@@ -1125,18 +1144,28 @@ pub unsafe fn asking(manager: usize) {
+     unsafe {
+         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+     };
++    let boot_rt_local = *BOOT_RT_LOCAL_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+     let mut given = Vec::new();
+     for o in &mut s.opts {
+         let Some(pick) = o.queued.take() else {
+             continue;
+         };
+         o.running = pick;
+-        if o.def.target.in_block()
+-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+-        {
+-            // SAFETY: our copy, BLOCK_SIZE bytes.
+-            unsafe { put(block, o.def.target, v) };
+-            given.push(format!("{}={}", o.def.key, o.number(v)));
++        if o.def.target.in_block() {
++            let written = pick.map(|i| o.def.choices[i].value);
++            let target_v = match o.title {
++                Some(title) => floor(o.def.key, written, title).or(Some(title)),
++                None => written,
++            };
++            if let Some(v) = target_v {
++                if o.def.key == "rt_local_shadows" && v > 0.0 && boot_rt_local == Some(0.0) {
++                    tracing::warn!("rt_local_shadows: booted at Low (1-slot pool); saved for next start to avoid live OOB crash");
++                    continue;
++                }
++                // SAFETY: our copy, BLOCK_SIZE bytes.
++                unsafe { put(block, o.def.target, v) };
++                given.push(format!("{}={}", o.def.key, o.number(v)));
++            }
+         }
+     }
+     QUEUED.store(false, Ordering::Release);
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 0a09cd52..697541be 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -459,6 +459,15 @@ pub(super) const LOOPS_OPEN: &[u64] = &[
+     0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+     0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+     0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
++    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
++    0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades
++    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
++    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
++    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
++    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
++    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
++    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
++    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
+ ];
+ 
+ /// Whether the program in `c` is one of [`LOOPS_OPEN`].

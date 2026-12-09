@@ -1,6 +1,6 @@
-# Fork Author Implementation Guide (`larp-rt-ultra`)
+# Fork Author Implementation Guide (`larp-rt-ultra` v2.0)
 
-This document is a clean-room engineering reference for **`larp` fork authors** who want to understand how `larp-rt-ultra` works and implement **PC Ultra+ Ray Tracing**, **DLSS Ray Reconstruction (DLSS-RR) pass-through clarity**, and the associated **stability & CTD fixes** natively in Rust (with zero ReShade dependency).
+This document is a clean-room engineering reference for **`larp` fork authors** who want to understand how `larp-rt-ultra` v2.0 works and implement **True Full-Res Q3 Ray-Traced Reflections**, **configurable Q3 RTGI ScreenProbes**, **hidden BVH Tier 4 (`PC Ultra+`)**, **crisp SR denoiser tuning**, and the associated **stability & DLSS-RR fixes** natively in Rust (with zero ReShade dependency).
 
 All offsets below target executable PE TimeDateStamp **`0x6AF783D4`** (BLAKE3 prefix `b99f876b`, image base `0x140000000`, `SizeOfImage >= 0x0AC00000`).
 
@@ -14,150 +14,149 @@ The renderer stores four RT / GI / Stochastic Reflection (SR) quality presets in
 | :--- | :--- | :--- | :--- |
 | `Q0` (`low`) | `0` | `0x06B4D760` | Half-res SR `[1,1,1]`, 32px RTGI, 16-probe atlas, 12 SSR steps |
 | `Q1` (`medium`) | `1` | `0x06B4D860` | Half-res SR `[1,1,1]`, 32px RTGI, 16-probe atlas, 24 SSR steps |
-| `Q2` (`high`) | `2` | `0x06B4D960` | Half-res SR `[1,1,1]`, secondary BVH (`+0xC2=1`), `[1.0, 2.0]` at `+0x60` |
-| `Q3` (`ultra`) | `3` | `0x06B4DA60` | Full-res SR `[0,0,0]`, 8px RTGI, 32-probe atlas, 32 SSR steps — **4 bugs below** |
+| `Q2` (`high`) | `2` | `0x06B4D960` | Half-res SR `[1,1,1]`, secondary BVH (`+0xC2=1`), `+0x60=[1,2]`, `+0x70=[0.5,0.75]`, `+0x80..+0xA0=[0,0.25]` |
+| `Q3` (`ultra`) | `3` | `0x06B4DA60` | **Full-res SR `[0,0,0]`**, `8px` RTGI (`+0x00=8, +0x04=1, +0x0C=4.0`), `16` ATrous (`+0x2C/+0x30/+0x38`), `32`-probe atlas (`+0xF0`), `32` SSR steps (`+0x40`) |
 
-### Why Raw `Q3` (`global_illumination_quality = ultra`) Breaks Under `larp`
+### Exact Root Causes & Fixes That Unlock Clean Full-Res `Q3`
 
-1. **QNaN Divide-by-Zero (`+0x80`, `+0x90`, `+0xA0`):**
-   - `Q3` stores `[1.0, 1.0, 1.0, 1.0]` at `0x06B4DAE0`, `0x06B4DAF0`, and `0x06B4DB00`.
-   - `sr_init_reset` (`RVA 0x01EEA9E0`) copies those three vectors to live globals `0x0876E160`, `0x0876E170`, and `0x0876E180`.
-   - The SR constant-buffer builder (`RVA 0x0358DF90`, specifically `0x0358EB9D..0x0358EC82`) computes an **unguarded** `1 / (e1 - e0)` via `vrcpps` + Newton-Raphson, injecting **QNaN** into three CB vectors.
-   - *(Note: `+0x60` and `+0x70` also hold `[1.0, 1.0, 1.0, 1.0]` in `Q3`, but those two have an explicit `a == b == 1.0 -> [1.0, 2.0]` guard in the CB builder and do not produce NaN.)*
-   - **Fix (Permanent Guard):** Patch `0x06B4DAE0..0x06B4DB00` (and live `0x0876E160..0x0876E180` if already loaded) to finite `[0.75, 1.0, 0.75, 0.75]` before `sr_init_reset` runs. Never restore `[1.0, 1.0, 1.0, 1.0]`.
+1. **Half-Res Upscaler Mismatch (`byte_146B4DF58` at RVA `0x06B4DF58` — Causes 8×8 Neon Blue/Purple Dot Grid):**
+   - `byte_146B4DF58` defaults to `1` (half-res 2× SR upscaler). Even when `Q3` sets SR resolution shifts `+0x20/+0x24/+0x28 = [0, 0, 0]` (full-res `E210`), leaving `byte_146B4DF58 == 1` causes `sub_143596520` to run the hardcoded 2× half-res upscaler (`sub_143597640`, reading `E750[0]`/`[1]` with half-res `(gy*8, gx*8)` tile coords) and causes `sub_1404D6570` to sample `E310[0]` instead of `E210[0]`, while skipping `sub_143591060` on viewport 0.
+   - **Fix:** Check active GI tier (`dword_146B4DEF4`, RVA `0x06B4DEF4`, written by `sr_init_reset`). When `== 3`, write **`byte_146B4DF58 = 0`** (routes SR to the native full-res direct path: `sub_143591060` + inline `E710`/`E720` in `sub_143596520` + direct `E210[0]` read in `sub_1404D6570`). When `<= 2`, write **`byte_146B4DF58 = 1`**.
+   - **Timecycle persistence:** `sub_1415EB440` (timecycle/weather update) can overwrite `byte_146B4DF58`, `0x06B4DF40`, `0x06B4DF48`, `0x06B4DF00`, and `0x06B4E010`. Re-enforce `byte_146B4DF58` and SR RAM tuning once per frame on the render thread (`sr_frame_update`, RVA `0x0022AEE0`) and in `sr_init_reset` post-hook.
 
-2. **Simultaneous UAV Aliasing + Heap Double-Free (`+0x20/+0x24/+0x28 = [0, 0, 0]`):**
-   - When SR resolution equals full resolution (`sr_W >= full_W`), `sr_init_reset` skips allocating distinct half-res tile lists (`E640`/`E660`) and aliases `E640[layer] = E680[layer]` and `E660[layer] = E6A0[layer]`.
-   - `CS_Tiling_Generate_Opaque` (car paint) and `CS_Tiling_Generate_Alpha` (windshields/glass) bind both UAVs concurrently to the same underlying buffer.
-   - Worse, `SR_Destroy` (`RVA 0x0358D170`) unconditionally frees both pairs on frame reset or shutdown (**double-free crash hazard**).
+2. **QNaN Divide-by-Zero (`+0x60..+0xA0`):**
+   - `Q3` stores degenerate `[1.0, 1.0, 1.0, 1.0]` at `+0x60` (`0x06B4DAC0`), `+0x70` (`0x06B4DAD0`), `+0x80` (`0x06B4DAE0`), `+0x90` (`0x06B4DAF0`), and `+0xA0` (`0x06B4DB00`).
+   - `sr_init_reset` (`0x01EEA9E0`) copies them to live globals:
+     - `Q+0x60` → `0x06B4DF70` and `0x06B4DF80`
+     - `Q+0x70` → `0x06B4DF90`
+     - `Q+0x80/+0x90/+0xA0` → `0x0876E160`, `0x0876E170`, `0x0876E180`
+   - The SR CB builder (`0x0358DF90`) computes an unguarded `1 / (e1 - e0)` on `E160/E170/E180`, producing **QNaN**.
+   - **Fix (Permanent Guard):** Patch `Q3 +0x60/+0x70` (and live `DF70/DF80/DF90`) to `[1.0, 2.0, 1.0, 1.0]` and `Q3 +0x80/+0x90/+0xA0` (and live `E160/E170/E180`) to Q2's proven `[0.0, 0.25, 0.0, 0.0]` (or Q1 `[0.75, 1.0, 0.75, 0.75]`). Never restore `[1.0, 1.0, 1.0, 1.0]`.
+   - **Do NOT patch `0x0876E150`** (not a live vector copy of `Q+0x70` — `Q+0x70` copies to `0x06B4DF90`).
 
-3. **Unpatched Wave64 Shaders at Full-Res 8×8 Tiles:**
-   - At `Q3`, the SR tile-dispatch flag switches all SR passes to full-res 8×8 tiles (4–8 groups per 16×16 block instead of 1–2).
-   - Several SR shaders (`CS_RayPrePass_Opaque_SSR`, `CS_RayPrePass_Alpha`, `CS_GenerateRayBins`, `CS_RayBudgeting_Cull_RayBinning`, `CS_Tiling_Generate_Alpha`) assume 64-lane waves and corrupt tile borders on Wave32 NVIDIA GPUs when not in the translator's Wave64-emulation list.
+3. **`SR_Destroy` Double-Free Guard (`0x0358D170`) — Do NOT Break `E640`/`E680` Aliasing:**
+   - At Q3 (`sr_W >= full_W`), `sr_init_reset` intentionally aliases `E640[i] = E680[i]` and `E660[i] = E6A0[i]` because `CS_Tiling_Generate_Opaque` writes only `E680` at Q3 while later passes read `E640`.
+   - **Warning:** Do **NOT** NOP `jnb` at `0x01EECDE7` to force separate `E640`/`E680` allocations — leaving `E640` unpopulated turns chrome/car roofs solid neon purple!
+   - **Fix:** Keep the aliasing intact and place a pre-hook on `SR_Destroy` (`0x0358D170`) that zeroes `E640[i]` when `E640[i] == E680[i]` and zeroes `E660[i]` when `E660[i] == E6A0[i]` (`i = 0..2`) before the destructor frees them.
 
-4. **D3D12 65,535 `DispatchIndirect` X-Group Limit Overflow:**
-   - At 2560×1440 full-res SR, `8 * ceil(W/16) * ceil(H/16)` hits **115,200 groups**, exceeding D3D12's 65,535 `DispatchIndirect` X-dimension limit on SR passes not covered by the layer's indirect-dispatch splitter — producing the visible ~8px black/purple grid across reflective cars and glass.
+4. **Decoupling Q3 Full-Res Reflections from the 8px ScreenProbes FPS Cliff (`+0x00/+0x04/+0x0C` & Sticky `0x06B4DC88`):**
+   - Native Q3 sets ScreenProbes spacing `+0x00 = 8`, `+0x04 = 1`, `+0x0C = 4.0f` (`16×` more ScreenProbe tiles than Q2's `32, 4, 2.0f`), which alone can cost ~25+ ms/frame even on an RTX 5090.
+   - **Sticky clamp pitfall:** `sub_141EE7BC0` (ScreenProbes init) executes `v47 = min(dword_146B4DC88, spacing); dword_146B4DC88 = v47;`. Once Q3 runs with `spacing = 8`, `dword_146B4DC88` (`RVA 0x06B4DC88`, stock `32`) stays permanently clamped to `8` unless explicitly reset!
+   - **Fix:** Patch `Q3 +0x00/+0x04/+0x0C` (`0x06B4DA60`, `0x06B4DA64`, `0x06B4DA6C`) to `(32, 4, 2.0f)` for fast Full-Res Q3 SR, or `(16, 2, 2.0f)` for `4×`-denser RTGI, and reset `0x06B4DC88` to the target spacing before triggering frame reset. Live active spacing is readable at `0x06B4DC84`.
+   - Also clamp `Q3 +0x2C/+0x30/+0x38` (`0x06B4DA8C`, `0x06B4DA90`, `0x06B4DA98`, stock `[16, 16, 16]`) to `[2, 2, 2]` before `sr_init_reset`.
 
-### Recommended Native Implementation: `Q2+` Clean Hybrid
+5. **D3D12 65,535 `DispatchIndirect` X-Group Limit (`larp-gpu/src/indirect.rs`):**
+   - At 1440p/4K full-res Q3, these 8 SR/RTGI indirect dispatches can exceed D3D12's 65,535 X-group limit and should be added to `OVER`:
+     - `03e3e26783a5799b` (`CS_RayBudgeting_Cull_RayBinning`)
+     - `63381c3250b287fa` (`SpatialFilter_Std` — remove from `BOUNDED`)
+     - `6d7fe7745ab9c6d8` (`RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar`)
+     - `7168dd781ca7efb9` (`CS_RayPrePass_Opaque_SSR`)
+     - `d2b169b82f67ec5b` (`CS_RayPrePass_Alpha`)
+     - `dd411d22d78b3625` (`CS_GenerateRayBins`)
+     - `f22a76fcb967ee59` (`ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar`)
+     - `ff6fdf23ce0b9048` (`SpatialFilter` — remove from `BOUNDED`)
+   - **Performance warning:** Keep indirect splitting scoped strictly to `OVER` (do **not** enable blanket splitting for uncatalogued indirect dispatches — each split injects a compute clamp pass + global GPU pipeline barrier `Wait::ClampAfter` + 4× `ExecuteIndirect`).
 
-Keep `global_illumination_quality = high` (`2`, keeping SR shifts at `[1, 1, 1]`) and patch `Q3`'s clean, bug-free upgrades into the `Q2` row (`0x06B4D960`) before `sr_init_reset` runs:
+6. **Console 2,048 MB Transient Render-Target Alias Heap Cap (`sub_142473E20`, RVA `0x02473E88`):**
+   - `sub_142473E20` asserts `requested_bytes <= (qword_1475EAEB8 << 16)` (`0x80000000` = `2,048 MB`, allocated once at boot in `sub_141D488A0`). Native 4K (`DLAA`) + Full-Res Q3 + `4096×16384` sun shadows requests ~`2,360 MB` and hits `__debugbreak()`. Using DLSS Quality/Balanced at 4K stays safely under 2,048 MB.
 
-| Field | RVA (`Q2` row) | Type | Stock `Q2` | Clean `Q2+` Hybrid | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| SSR max march steps | `0x06B4D9A0` (`+0x40`) | `i32` | `24` | `32` | Longer/cleaner screen-space reflection march before BVH fallback |
-| RT reflection roughness cutoff | `0x06B4D9D0` (`+0x70`) | `f32[4]` | `[0.5, 0.75, 0.5, 0.5]` | `[1.0, 2.0, 1.0, 1.0]` | Extends RT reflections to rougher surfaces (matches `Q2 +0x60`, finite) |
-| Radiance Cache probe atlas dim | `0x06B4DA50` (`+0xF0`) | `i32` | `16` | `32` | Doubles world-space GI probe atlas resolution |
-| *(Optional)* RTGI ScreenProbes spacing | `0x06B4D960` (`+0x00/+0x04/+0x0C`) | `i32, i32, f32` | `32, 4, 2.0` | `8, 1, 4.0` | 4× RTGI ScreenProbes density (independent of SR `[1, 1, 1]`; benchmark separately) |
+7. **Clean `Q2+` Hybrid Pitfall:**
+   - If keeping `Q2` (`gi_quality = 2`) with half-res SR, you can safely upgrade `Q2 +0x40` (`24 -> 32` SSR steps) and `Q2 +0xF0` (`16 -> 32` Radiance Cache atlas), but **do NOT overwrite `Q2 +0x70`** (`[0.5, 0.75]` → `[1.0, 2.0]`): forcing full roughness through Q2's half-res SR upscaler triggers bright 16×16 squares on glossy car paint.
 
 ---
 
-## 2. Live RT Denoiser & DLSS-RR Pass-Through Globals (`.data`)
+## 2. Live RT Denoiser & Clarity Globals (`.data`)
 
 All globals below are live, writable `.data` values read every frame with **zero frame reset** required.
 
+### Why Crisp 2-Pass SR Beats Full Bypass with DLSS-RR
+The title composites SR reflections, RTGI, and RT shadows into a single HDR buffer **before** DLSS-RR runs (there are no separate diffuse/specular/hit-distance inputs to NGX). Setting `0x06B4DF28 = 0` and `ATrous = 0` dumps raw 1-spp stochastic reflection noise directly into DLSS-RR + Frame Generation, causing visible grain and motion smearing. Keeping a light, crisp **2-pass** SR denoiser eliminates both console blur and raw 1-spp speckle/smear while clamping Q3's stock 16-pass ATrous stall.
+
 ### Stochastic Reflections (SR)
 
-| RVA | Type | Stock (`Q2`) | `crisp` (DLSS/DLAA) | `rr_passthrough` (DLSS-RR) | Notes |
+| RVA | Type | Stock (`Q2` / `Q3`) | v2.0 Crisp Default | Experimental Bypass | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `0x06B4DF28` | `u8` | `1` | `1` | `0` | **`0` skips 2-pass spatial ATrous (`0x004D5D90`) & history/variance bind while keeping the resolve output UAV populated (zero black reflections).** |
-| `0x06B4E030` | `i32` | `4` (`16` Q3) | `2` | `0` | Spatial ATrous step count (`0` skips ATrous). Rewritten by `sr_init_reset` — re-apply in post-hook! |
-| `0x06B4DF18` | `i32` | `2` (`16` Q3) | `2` | `1` | Live SR temporal sample cap (`CB[0x70]`). Rewritten by `sr_init_reset`. |
-| `0x06B4DF1C` | `i32` | `2` (`16` Q3) | `2` | `1` | Live SR temporal sample cap ×4 (`CB[0x74]`). Rewritten by `sr_init_reset`. |
-| `0x06B4DF48` | `f32` | `8.0` | `2.5` | `1.0` | **Real live per-frame SR temporal ramp (`CB[0x8C]`).** |
-| `0x06B4DF40` | `f32` | `0.05` | `0.18` | `0.40` | **Real live SR min temporal blend alpha.** |
-| `0x06B4DF00` | `f32[2]` | `[0.025, 0.05]` | `[0.06, 0.12]` | `[0.15, 0.30]` | Loaded as a **64-bit `qword` (2 floats only)** — write only 8 bytes, not 16! |
-| `0x06B4E010` | `f32[4]` | `[75, 150, 75, 75]` | `×2.0` (`[150, 300, ...]`) | `×2.5` (`[187.5, 375, ...]`) | SR max trace distance (meters). |
+| `0x06B4DF28` | `u8` | `1` | **`1`** | `0` | `0` skips spatial ATrous & history/variance bind (experimental raw 1-spp). |
+| `0x06B4E030` | `i32` | `4` / `16` | **`2`** | `0` | Spatial ATrous step count. Rewritten by `sr_init_reset` — clamp in Q3 table & post-hook! |
+| `0x06B4DF18` | `i32` | `2` / `16` | **`2`** | `1` | Live SR temporal sample cap (`CB[0x70]`). Rewritten by `sr_init_reset`. |
+| `0x06B4DF1C` | `i32` | `2` / `16` | **`2`** | `1` | Live SR temporal sample cap ×4 (`CB[0x74]`). Rewritten by `sr_init_reset`. |
+| `0x06B4DF48` | `f32` | `8.0` | **`3.0`** | `1.5` | Real live per-frame SR temporal ramp (`CB[0x8C]`). Rewritten by timecycle (`sub_1415EB440`) — enforce per-frame. |
+| `0x06B4DF40` | `f32` | `0.05` | **`0.15`** | `0.30` | Real live SR min temporal blend alpha. Enforce per-frame. |
+| `0x06B4DF00` | `f32[2]` | `[0.025, 0.05]` | **`×2.0`** (`[0.05, 0.10]`) | `×4.0` | Loaded as a **64-bit `qword` (2 floats only)** — write only 8 bytes! |
+| `0x06B4E010` | `f32[4]` | `[75, 150, 75, 75]` | **`×1.5`** (`[112.5, 225, ...]`) | `×1.5` | SR max trace distance (meters). `3.0×` adds heavy BVH traversal cost. |
 
 **Common pitfalls to avoid:**
-- **Do NOT tune `0x06B4E004` thinking it is the SR temporal ramp:** Disassembly of `0x0022AEE0` shows `0x06B4E004` is only a post-camera-cut fade counter (`clamp(frames_since_cut / E004, 0, 1)`) that saturates to `1.0` after 8 frames and has zero effect during gameplay.
-- **Do NOT set `0x06B4E020 = 0` or pipeline-skip `TemporalResolve*` shaders:** Alpha (glass) and Water layers rely on the resolve pass to populate their reflection targets; skipping them causes black/missing reflections.
-- **Do NOT overwrite `sr_spatial_steps` or `DF18/DF1C` in `Mode::Off` inside `after_sr_reset`:** Refresh your cached stock values immediately after the original `sr_init_reset` runs so switching GI tiers preserves each tier's native values.
+- **Do NOT tune `0x06B4E004` thinking it is the SR temporal ramp:** It is only a post-camera-cut fade counter (`clamp(frames_since_cut / E004, 0, 1)`).
+- **Do NOT set `0x06B4E020 = 0` or pipeline-skip `TemporalResolve*` shaders:** Alpha (glass) and Water layers rely on the resolve pass; skipping them produces black reflections.
 
 ### RTGI ScreenProbes & World Radiance Cache
 
-| RVA | Type | Stock | `crisp` | `rr_passthrough` | Notes |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `0x06B4DC98` | `f32` | `0.995` | `0.90` | `0.80` | **ScreenProbes temporal hysteresis** (`0x03566BE0`) — major source of GI lag if missed! |
-| `0x06B4DC94` | `f32` | `8.0` | `4.5` | `2.5` | **ScreenProbes temporal/spatial filter weight** (`0x03566BE0`). |
-| `0x06B4DD94` | `f32` | `0.995` | `0.92` | `0.82` | Radiance Cache primary hysteresis (`0x03573AD0`). |
-| `0x06B4DD9C` | `f32` | `0.95` | `0.85` | `0.78` | Radiance Cache secondary hysteresis. |
-| `0x06B4DE28` | `f32` | `0.95` | `0.88` | `0.80` | Radiance Cache tertiary hysteresis. |
-| `0x06B4DE20` | `i32` | `1` | `2` | `3` | Radiance Cache update iterations (`2 * N` passes/frame). |
-| `0x06B4DE24` | `u32` | `8` | `16` | `24` | Radiance Cache probe batch size. |
+| RVA | Type | Stock | v2.0 Balanced Crisp | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `0x06B4DC98` | `f32` | `0.995` | **`0.94`** | ScreenProbes temporal hysteresis (`0x03566BE0`). |
+| `0x06B4DC94` | `f32` | `8.0` | **`5.0`** | ScreenProbes temporal/spatial filter weight. |
+| `0x06B4DD94` | `f32` | `0.995` | **`0.94`** | Radiance Cache primary hysteresis (`0x03573AD0`). |
+| `0x06B4DD9C` | `f32` | `0.95` | **`0.90`** | Radiance Cache secondary hysteresis. |
+| `0x06B4DE28` | `f32` | `0.95` | **`0.90`** | Radiance Cache tertiary hysteresis. |
+| `0x06B4DE20` | `i32` | `1` | **`1`** | Radiance Cache update iterations (`2 * N` passes/frame). Avoid `3` + `batch=24` (`9×` ray spike). |
+| `0x06B4DE24` | `u32` | `8` | **`12`** | Radiance Cache probe batch size (`+50%` responsiveness without FPS cliff). |
 
 ### RT Local Shadows
 
-| RVA | Type | Stock | `crisp` | `rr_passthrough` | Notes |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `0x06B531DC` | `f32` | `1.0` | `0.90` | `0.85` | Direct blend factor. |
-| `0x06B5321C` | `f32` | `0.25` | `0.30` | `0.40` | Direct base blend 1. |
-| `0x06B53224` | `f32` | `0.75` | `0.80` | `0.85` | Direct base blend 2. |
+| RVA | Type | Stock | Notes |
+| :--- | :--- | :--- | :--- |
+| `0x06B531DC` | `f32` | `1.0` | Direct blend factor. |
+| `0x06B5321C` | `f32` | `0.25` | Direct base blend 1. |
+| `0x06B53224` | `f32` | `0.75` | Direct base blend 2. |
 
-- **Pitfall:** `0x06B53220` and `0x06B53228` are subtracted from `1.0f` (`CB = 1.0 - val`, stock `1.0 - 1.0 = 0.0`) in `0x035D89F0`. Leave both untouched at `1.0f`.
+- **Pitfall:** `0x06B53220` and `0x06B53228` are subtracted from `1.0f` in `0x035D89F0`. Leave both untouched at `1.0f`.
+- **Wave32 blocky local shadows root cause (for `larp` shader/translator authors):**
+  - Two shipped RT local shadow replacement compute shaders (`07c93bfb77fecebb.compute.dxil` and `4e816e1ef600ddcf.compute.dxil`) were compiled at `NumThreads=(64,1,1)` without `groupshared` cross-wave reductions (so on NVIDIA `Wave32`, Wave 0 and Wave 1 compute independent 32-lane sums and divide by `64.0`, creating hard 8×4/8×8 shadow blocks on headlights/local lights). Adding `groupshared` 64-lane cross-wave exchange (`or`, `fadd`, `UMin`, `FMin`, 64-lane `Countbits`) with barriers fixes both cleanly.
+  - Additionally, 9 of the 18 `CS_ShadowRenderTiled*` passes (`0xab5455fc6abb804f`, `0x191ecaed66eea3b1`, `0x31d703207b51549a`, `0x56f3bf2d9388e5a7`, `0x804b342cb4b9d1e9`, `0x1d44a723bdebbf27`, `0x240cb516c1af0bc3`, `0x466ec41d3f9d24c0`, `0x65de113e23fa4fdd`) should be included in `LOOPS_OPEN` in `larp-shader/src/emit/by_hash.rs`.
 
 ---
 
 ## 3. Hidden `bvh_quality = 4` (`PC Ultra+`) & Pool Headroom
 
 - Settings block offset: **`+0x4F8`** (`i32`, inner `+0xA8`).
-- `0x05C137B0` implements `case 4`: `1.0×` HD meshes, `16/16` slices, and expanded BVH build radii (100% bounds-safe in the engine).
+- `0x05C137B0` implements `case 4`: `1.0×` HD meshes, `16/16` slices, and expanded BVH build radii (bounds-safe in the engine).
 - **Two consumers exist in the engine:**
-  1. `0x05ED8050(int32_t q)` writes `dword_146ADE5BC` (`RVA 0x06ADE5BC`), later consumed by `0x05C13630 -> 0x05C137B0`.
+  1. `0x05ED8050(int32_t q)` writes `dword_146ADE5BC` (`RVA 0x06ADE5BC`), consumed by `0x05C13630 -> 0x05C137B0`.
   2. `0x056F6CC0` reads `block[0x4F8]` directly and passes it to `0x00BFB0B0(uint32_t q)` (the BVH pool allocator).
-- **Native Rust integration:** Simply add `("ultra+", 4.0)` to `QUALITY_BVH` in `larp-game/src/settings.rs` and let `applying()` write `4` directly (no detours needed when integrated natively!).
 - **`larp-gpu` RT Positions Pool (`crates/larp-gpu/src/rt.rs`):**
-  - Default `POOL_MB = 512` can silently exhaust under `bvh_quality = 4` (36 bytes/triangle + fragmentation), causing TLAS builds to drop their host structure silently in release builds.
-  - Because `rt.rs` uses a `Sparse` reserved buffer mapped in 1 MiB chunks on demand (**0 extra physical VRAM until used**), raising the default `POOL_MB` to **`2048`** when `Sparse` is supported (keeping a `512` fallback for non-sparse) + adding a one-shot `tracing::warn!` on first refusal eliminates silent BVH 4 truncation.
+  - Default `POOL_MB = 512` can silently exhaust under `bvh_quality = 4` (36 bytes/triangle + fragmentation).
+  - Raising the default `Sparse` reserved pool to **`2048` MiB** (mapped lazily in 1 MiB chunks, keeping `512` MiB fallback for non-sparse) + logging a one-shot `tracing::warn!` on refusal prevents silent TLAS truncation.
 
 ---
 
 ## 4. Critical `rt_local_shadows` Boot-Only Pool CTD Guard
 
 - Settings block offset: **`+0x58C`** (`i32`, inner `+0x13C`).
-- `0x05B28160` allocates `qword_1484CEA58` **exactly once at boot** (`if (qword_1484CEA58 == 0)`):
-  - If booted with `rt_local_shadows == 0` (`low` / `default`): allocates **1 slot**.
-  - If booted with `rt_local_shadows > 0` (`medium` / `high` / `ultra`): allocates **33 slots**.
-- Flipping `rt_local_shadows` from `0 -> >0` live (via F10 or `SettingsManager::Set`) sets `word_148D59C28 = 257` without reallocating `qword_1484CEA58`, causing `0x04EAB820` (`RVA 0x04EAB9B4`) to read out of bounds on a job worker thread → **instant `0xC0000005` CTD**.
-- **Native Rust fix (`larp-hle/src/settings.rs`):** Record the effective boot value of `rt_local_shadows` on the first `applying()` call. If `boot_value == Some(0.0)`, report `When::Start(...)` in `Opt::when()` and refuse to write `> 0.0` in `asking()` (saving the change to `settings.ini` for the next launch). Do **not** statically change `Setting.when` to `When::Start` if your `at_launch()` ignores `settings.ini` for `When::Start` options!
-- **Related `settings.rs` fix:** Apply `floor()` inside `asking()` as well as `applying()`, otherwise reverting `bvh_quality` or `shadow_soft_shadows` back to `default` in F10 writes the un-floored title value and gets stuck.
+- `0x05B28160` allocates `qword_1484CEA58` **once at boot** (`1` slot if `rt_local_shadows == 0`, `33` slots if `> 0`).
+- Flipping `rt_local_shadows` from `0 -> >0` live causes an immediate `0xC0000005` OOB read in `0x04EAB820` (`RVA 0x04EAB9B4`).
+- **Fix:** Record the effective boot value of `rt_local_shadows` on first apply and refuse live `0 -> >0` transitions (save for next launch).
 
 ---
 
 ## 5. `larp-gpu` DLSS Ray Reconstruction Fixes for Fork Authors
 
-Inspecting `crates/larp-gpu/src/{dlss.rs, gbuffer.rs, rrdecode.rs}` revealed five concrete bugs that degrade DLSS-RR quality or reliability:
-
-1. **Default DLSS-RR Model Preset (`dlss.rs`):**
-   - `LARP_DLSS_RR_PRESET` defaults to `0` (driver default / older model) even though DLSS-SR explicitly defaults to Transformer Presets `M`/`K` and shipped `nvngx_dlssd.dll` (`v310.9.16.0`) includes Transformer Presets `D`, `E`, and `F`.
-   - **Fix:** Default `LARP_DLSS_RR_PRESET` to **`5` (Preset E)** and format `0` as `"default"` in `preset_name()`.
-2. **G-Buffer Secondary-Pass Clobbering & Reset Staleness (`gbuffer.rs` + `dlss.rs`):**
-   - `gbuffer::targets_bound()` unconditionally overwrites `SEEN` when any smaller pass (mirror/probe) binds the same 6-target format signature, causing `usable()` to fail and thrashing NGX feature destroy/recreate every frame.
-   - `SEEN` is never cleared on `dlss::resetting()` or `dlss::destroy_context()`, and `gbuffer::watch(false)` is never called in `destroy_context()`.
-   - **Fix:** Ignore same-frame binds with a smaller pixel area than `SEEN`, add `gbuffer::clear()`, call it in `resetting()` and `destroy_context()`, and call `gbuffer::watch(false)` in `destroy_context()`.
-3. **Permanent Session Kill on Transient Reset Errors (`dlss.rs`):**
-   - Any single transient `rr_guides()` failure during a frame reset (e.g., a G-buffer target freed mid-reset) sets `RR_BROKEN = true` permanently for the rest of the session.
-   - **Fix:** Treat transient guide lookup failures as a soft single-frame fallback (`rr_fell_back(Some(why))`), and clear `RR_BROKEN` on `resetting()` / `create_context()`.
-4. **Sticky `auto_exposure` Check (`dlss.rs`):**
-   - `(f.auto_exposure || !auto_exposure)` leaves the feature stuck in `DLSS_AUTO_EXPOSURE` forever if frame 1 lacked `ExposureTexture` even when frame 2+ supplies it.
-   - **Fix:** Check `f.auto_exposure == auto_exposure`.
-5. **DRS Guide Texture Churn (`rrdecode.rs`):**
-   - Allocate `Outputs` using `wanted_render` (grow-only `>= target_size`) instead of exact `== size` so dynamic resolution scaling doesn't reallocate three `RGBA16F` targets on every scale step.
-6. **Future High-Value Improvements (`rrdecode.rs` / `dlss.rs`):**
-   - `rrdecode.rs` currently outputs raw `F0` (`~0.04` for dielectrics) as `DLSS.Input.SpecularAlbedo` instead of view-dependent pre-integrated `EnvBRDFApprox(F0, roughness, NoV)` (can be computed using depth + camera matrices already available in `dlssfg.rs`).
-   - `dlss.rs` does not yet pass `SpecularHitDistance`, `DiffuseHitDistance`, or `MotionVectorsReflection` (all supported by `nvngx_dlssd.dll`).
+1. **Default DLSS-RR Model Preset (`dlss.rs`):** Default `LARP_DLSS_RR_PRESET` to **`5` (Transformer Preset E)** and format `0` as `"default"`.
+2. **G-Buffer Secondary-Pass Clobbering & Reset Staleness (`gbuffer.rs` + `dlss.rs`):** Ignore same-frame binds with a smaller pixel area than `SEEN`, clear `SEEN` on `resetting()` and `destroy_context()`, and call `gbuffer::watch(false)` in `destroy_context()`.
+3. **Permanent Session Kill on Transient Reset Errors (`dlss.rs`):** Treat transient guide lookup failures during resets as a single-frame fallback instead of permanently setting `RR_BROKEN = true`; clear `RR_BROKEN` on `resetting()` / `create_context()`.
+4. **Sticky `auto_exposure` Check (`dlss.rs`):** Check `f.auto_exposure == auto_exposure`.
+5. **DRS Guide Texture Churn (`rrdecode.rs`):** Grow-only `Outputs` allocation (`>= target_size`) + `EnvBRDFApprox(F0, roughness, NoV)` specular albedo guide.
 
 ---
 
 ## 6. Verified Non-AVX Hook Targets (For Standalone / C++ Add-ons)
 
-If hooking via MinHook (v1.3.3 HDE64 cannot relocate AVX `VEX` instructions inside the first 5–14 bytes — which is why `0x022434A0` and `0x05C137B0` fail with `MH_ERROR_UNSUPPORTED_FUNCTION` when a 14-byte jump is needed):
+All 6 targets below have verified non-AVX prologues safe for MinHook v1.3.3 HDE64:
 
 | Function | RVA | Verified Non-AVX Prologue | Thread | Role |
 | :--- | :--- | :--- | :--- | :--- |
-| `sr_frame_update` | `0x0022AEE0` | `56 53 48 83 EC 28` | Render | 1×/frame RAM clarity sync & live telemetry |
-| `sr_init_reset` | `0x01EEA9E0` | `55 41 57 41 56 41 55 41` | Reset | Pre-hook Q3 QNaN + Q2+ hybrid; post-hook refresh stock & re-apply SR tuning |
+| `sr_frame_update` | `0x0022AEE0` | `56 53 48 83 EC 28` | Render | 1×/frame `DF58` + SR RAM sync (guards against `sub_1415EB440`) & telemetry |
+| `sr_init_reset` | `0x01EEA9E0` | `55 41 57 41 56 41 55 41` | Reset | Pre-hook Q3 QNaN/table + sticky `DC88` reset + Q2+ hybrid; post-hook refresh & re-apply |
+| `sr_destroy` | `0x0358D170` | `41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28` | Reset/Exit | Clears aliased `E640==E680` / `E660==E6A0` pointers to prevent Q3 double-free |
 | `bvh_apply_wrap` | `0x05C13630` | `48 83 EC 28 E8 27 00 00 00` | Update/Reset | Syncs `dword_146ADE5BC` before `sub_145C137B0` |
 | `bvh_set_global` | `0x05ED8050` | `89 0D 66 65 C0 00 C3` | Update | Overrides `bvh_quality` right after `frame_settings_mgr_apply` |
 | `bvh_pool_init` | `0x00BFB0B0` | `41 57 41 56 41 55 41 54 56 57 55 53` | Update/Reset | Overrides `bvh_quality` passed to BVH pool allocator |
-
-All 10 other engine settings in `patch_settings_block` (`gi_quality`, `dir_shadow_quality`, `local_shadow_quality`, `rt_dir_shadows`, `world_height_shadows` [`0..3`], `lod_scale`, `tex_lod_scale_global`, `manual_mip_bias`, `vrs_enabled`, `shadow_soft_shadows`) were verified in disassembly to have **no** boot-only allocators and are live/reset-safe.
